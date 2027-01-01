@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import text
+from sqlalchemy import MetaData, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -13,9 +13,27 @@ from sqlalchemy.orm import DeclarativeBase
 
 from app.core.config import get_settings
 
+# Consistent constraint names keep Alembic diffs readable and downgrades reliable.
+NAMING_CONVENTION = {
+    "ix": "ix_%(column_0_label)s",
+    "uq": "uq_%(table_name)s_%(column_0_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+# Future approval workflows acquire row locks in this exact table order to avoid deadlocks.
+LOCK_ACQUISITION_ORDER = (
+    "purchase_orders",
+    "invoices",
+    "delivery_receipts",
+    "matches",
+    "reconciliations",
+)
+
 
 class Base(DeclarativeBase):
-    """Declarative base for future M1+ SQLAlchemy ORM models."""
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
 settings = get_settings()
@@ -39,10 +57,8 @@ AsyncSessionLocal = async_sessionmaker(
 
 
 async def check_database_connection(session: AsyncSession) -> None:
-    """Verify PostgreSQL connectivity using a lightweight read-only query."""
     await session.execute(text("SELECT 1"))
 
 
 async def dispose_engine() -> None:
-    """Dispose of the SQLAlchemy async engine connection pool."""
     await engine.dispose()

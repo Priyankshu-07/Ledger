@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+from enum import StrEnum
+
+from app.models.enums import (
+    CreditNoteStatus,
+    DocumentProcessingStatus,
+    InvoiceStatus,
+    JobStatus,
+    MatchStatus,
+    PurchaseOrderStatus,
+    ReconciliationStatus,
+)
+
+
+class InvalidStateTransitionError(ValueError):
+    def __init__(self, entity: str, current: StrEnum, target: StrEnum) -> None:
+        self.entity = entity
+        self.current = current
+        self.target = target
+        super().__init__(
+            f"Invalid {entity} transition from {current.value} to {target.value}"
+        )
+
+
+DOCUMENT_PROCESSING_TRANSITIONS: dict[DocumentProcessingStatus, frozenset[DocumentProcessingStatus]] = {
+    DocumentProcessingStatus.UPLOADED: frozenset({
+        DocumentProcessingStatus.QUEUED,
+        DocumentProcessingStatus.PROCESSING,
+        DocumentProcessingStatus.FAILED,
+    }),
+    DocumentProcessingStatus.QUEUED: frozenset({
+        DocumentProcessingStatus.PROCESSING,
+        DocumentProcessingStatus.FAILED,
+    }),
+    DocumentProcessingStatus.PROCESSING: frozenset({
+        DocumentProcessingStatus.EXTRACTED,
+        DocumentProcessingStatus.FAILED,
+    }),
+    DocumentProcessingStatus.EXTRACTED: frozenset(),
+    DocumentProcessingStatus.FAILED: frozenset({
+        DocumentProcessingStatus.QUEUED,
+    }),
+}
+
+PURCHASE_ORDER_TRANSITIONS: dict[PurchaseOrderStatus, frozenset[PurchaseOrderStatus]] = {
+    PurchaseOrderStatus.DRAFT: frozenset({
+        PurchaseOrderStatus.ISSUED,
+        PurchaseOrderStatus.CANCELLED,
+    }),
+    PurchaseOrderStatus.ISSUED: frozenset({
+        PurchaseOrderStatus.PARTIALLY_DELIVERED,
+        PurchaseOrderStatus.DELIVERED,
+        PurchaseOrderStatus.PARTIALLY_INVOICED,
+        PurchaseOrderStatus.INVOICED,
+        PurchaseOrderStatus.CANCELLED,
+    }),
+    PurchaseOrderStatus.PARTIALLY_DELIVERED: frozenset({
+        PurchaseOrderStatus.DELIVERED,
+        PurchaseOrderStatus.PARTIALLY_INVOICED,
+        PurchaseOrderStatus.INVOICED,
+        PurchaseOrderStatus.CLOSED,
+    }),
+    PurchaseOrderStatus.DELIVERED: frozenset({
+        PurchaseOrderStatus.PARTIALLY_INVOICED,
+        PurchaseOrderStatus.INVOICED,
+        PurchaseOrderStatus.CLOSED,
+    }),
+    PurchaseOrderStatus.PARTIALLY_INVOICED: frozenset({
+        PurchaseOrderStatus.INVOICED,
+        PurchaseOrderStatus.CLOSED,
+    }),
+    PurchaseOrderStatus.INVOICED: frozenset({
+        PurchaseOrderStatus.CLOSED,
+    }),
+    PurchaseOrderStatus.CLOSED: frozenset(),
+    PurchaseOrderStatus.CANCELLED: frozenset(),
+}
+
+INVOICE_TRANSITIONS: dict[InvoiceStatus, frozenset[InvoiceStatus]] = {
+    InvoiceStatus.DRAFT: frozenset({
+        InvoiceStatus.PENDING_VERIFICATION,
+        InvoiceStatus.CANCELLED,
+    }),
+    InvoiceStatus.PENDING_VERIFICATION: frozenset({
+        InvoiceStatus.MATCHED,
+        InvoiceStatus.DISCREPANCY_DETECTED,
+        InvoiceStatus.APPROVED,
+        InvoiceStatus.REJECTED,
+        InvoiceStatus.CANCELLED,
+    }),
+    InvoiceStatus.MATCHED: frozenset({
+        InvoiceStatus.DISCREPANCY_DETECTED,
+        InvoiceStatus.APPROVED,
+        InvoiceStatus.REJECTED,
+    }),
+    InvoiceStatus.DISCREPANCY_DETECTED: frozenset({
+        InvoiceStatus.PENDING_VERIFICATION,
+        InvoiceStatus.APPROVED,
+        InvoiceStatus.REJECTED,
+    }),
+    InvoiceStatus.APPROVED: frozenset(),
+    InvoiceStatus.REJECTED: frozenset(),
+    InvoiceStatus.CANCELLED: frozenset(),
+}
+
+CREDIT_NOTE_TRANSITIONS: dict[CreditNoteStatus, frozenset[CreditNoteStatus]] = {
+    CreditNoteStatus.DRAFT: frozenset({
+        CreditNoteStatus.ISSUED,
+        CreditNoteStatus.CANCELLED,
+    }),
+    CreditNoteStatus.ISSUED: frozenset({
+        CreditNoteStatus.APPLIED,
+        CreditNoteStatus.CANCELLED,
+    }),
+    CreditNoteStatus.APPLIED: frozenset(),
+    CreditNoteStatus.CANCELLED: frozenset(),
+}
+
+MATCH_TRANSITIONS: dict[MatchStatus, frozenset[MatchStatus]] = {
+    MatchStatus.PROPOSED: frozenset({
+        MatchStatus.CONFIRMED,
+        MatchStatus.REJECTED,
+    }),
+    MatchStatus.CONFIRMED: frozenset(),
+    MatchStatus.REJECTED: frozenset(),
+}
+
+RECONCILIATION_TRANSITIONS: dict[ReconciliationStatus, frozenset[ReconciliationStatus]] = {
+    ReconciliationStatus.PENDING_REVIEW: frozenset({
+        ReconciliationStatus.MATCHED,
+        ReconciliationStatus.DISCREPANCY_FOUND,
+        ReconciliationStatus.APPROVED,
+        ReconciliationStatus.REJECTED,
+    }),
+    ReconciliationStatus.MATCHED: frozenset({
+        ReconciliationStatus.PENDING_REVIEW,
+        ReconciliationStatus.DISCREPANCY_FOUND,
+        ReconciliationStatus.APPROVED,
+        ReconciliationStatus.REJECTED,
+    }),
+    ReconciliationStatus.DISCREPANCY_FOUND: frozenset({
+        ReconciliationStatus.PENDING_REVIEW,
+        ReconciliationStatus.APPROVED,
+        ReconciliationStatus.REJECTED,
+    }),
+    ReconciliationStatus.APPROVED: frozenset(),
+    ReconciliationStatus.REJECTED: frozenset(),
+}
+
+JOB_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
+    JobStatus.PENDING: frozenset({
+        JobStatus.PROCESSING,
+        JobStatus.FAILED,
+    }),
+    JobStatus.PROCESSING: frozenset({
+        JobStatus.COMPLETED,
+        JobStatus.RETRYING,
+        JobStatus.FAILED,
+    }),
+    JobStatus.RETRYING: frozenset({
+        JobStatus.PROCESSING,
+        JobStatus.FAILED,
+    }),
+    JobStatus.COMPLETED: frozenset(),
+    JobStatus.FAILED: frozenset({
+        JobStatus.PENDING,
+    }),
+}
+
+_TRANSITION_REGISTRY: dict[type[StrEnum], tuple[str, dict[StrEnum, frozenset[StrEnum]]]] = {
+    DocumentProcessingStatus: ("document", DOCUMENT_PROCESSING_TRANSITIONS),  # type: ignore[dict-item]
+    PurchaseOrderStatus: ("purchase_order", PURCHASE_ORDER_TRANSITIONS),  # type: ignore[dict-item]
+    InvoiceStatus: ("invoice", INVOICE_TRANSITIONS),  # type: ignore[dict-item]
+    CreditNoteStatus: ("credit_note", CREDIT_NOTE_TRANSITIONS),  # type: ignore[dict-item]
+    MatchStatus: ("match", MATCH_TRANSITIONS),  # type: ignore[dict-item]
+    ReconciliationStatus: ("reconciliation", RECONCILIATION_TRANSITIONS),  # type: ignore[dict-item]
+    JobStatus: ("job", JOB_TRANSITIONS),  # type: ignore[dict-item]
+}
+
+
+def can_transition(current: StrEnum, target: StrEnum) -> bool:
+    if type(current) is not type(target):
+        raise TypeError("current and target statuses must be the same enum type")
+    entry = _TRANSITION_REGISTRY.get(type(current))
+    if entry is None:
+        raise TypeError(f"No state machine registered for {type(current).__name__}")
+    _, transitions = entry
+    return target in transitions.get(current, frozenset())
+
+
+def transition_status[E: StrEnum](current: E, target: E) -> E:
+    """Validate and return the next status, rejecting disallowed transitions."""
+    if type(current) is not type(target):
+        raise TypeError("current and target statuses must be the same enum type")
+    entry = _TRANSITION_REGISTRY.get(type(current))
+    if entry is None:
+        raise TypeError(f"No state machine registered for {type(current).__name__}")
+    entity_name, transitions = entry
+    if target not in transitions.get(current, frozenset()):
+        raise InvalidStateTransitionError(entity_name, current, target)
+    return target

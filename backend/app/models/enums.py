@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+from enum import StrEnum
+
+
+class DocumentType(StrEnum):
+    PURCHASE_ORDER = "PURCHASE_ORDER"
+    INVOICE = "INVOICE"
+    DELIVERY_RECEIPT = "DELIVERY_RECEIPT"
+    CREDIT_NOTE = "CREDIT_NOTE"
+
+
+class DocumentProcessingStatus(StrEnum):
+    UPLOADED = "UPLOADED"
+    QUEUED = "QUEUED"
+    PROCESSING = "PROCESSING"
+    EXTRACTED = "EXTRACTED"
+    FAILED = "FAILED"
+
+
+class PurchaseOrderStatus(StrEnum):
+    DRAFT = "DRAFT"
+    ISSUED = "ISSUED"
+    PARTIALLY_DELIVERED = "PARTIALLY_DELIVERED"
+    DELIVERED = "DELIVERED"
+    PARTIALLY_INVOICED = "PARTIALLY_INVOICED"
+    INVOICED = "INVOICED"
+    CLOSED = "CLOSED"
+    CANCELLED = "CANCELLED"
+
+
+class InvoiceStatus(StrEnum):
+    DRAFT = "DRAFT"
+    PENDING_VERIFICATION = "PENDING_VERIFICATION"
+    MATCHED = "MATCHED"
+    DISCREPANCY_DETECTED = "DISCREPANCY_DETECTED"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    CANCELLED = "CANCELLED"
+
+
+class DeliveryStatus(StrEnum):
+    RECORDED = "RECORDED"
+    VERIFIED = "VERIFIED"
+    DISPUTED = "DISPUTED"
+    CANCELLED = "CANCELLED"
+
+
+class CreditNoteStatus(StrEnum):
+    DRAFT = "DRAFT"
+    ISSUED = "ISSUED"
+    APPLIED = "APPLIED"
+    CANCELLED = "CANCELLED"
+
+
+class MatchMethod(StrEnum):
+    EXACT = "EXACT"
+    FUZZY = "FUZZY"
+    SEMANTIC = "SEMANTIC"
+
+
+class MatchStatus(StrEnum):
+    PROPOSED = "PROPOSED"
+    CONFIRMED = "CONFIRMED"
+    REJECTED = "REJECTED"
+
+
+class ReconciliationStatus(StrEnum):
+    PENDING_REVIEW = "PENDING_REVIEW"
+    MATCHED = "MATCHED"
+    DISCREPANCY_FOUND = "DISCREPANCY_FOUND"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
+class JobStatus(StrEnum):
+    PENDING = "PENDING"
+    PROCESSING = "PROCESSING"
+    RETRYING = "RETRYING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"

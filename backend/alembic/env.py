@@ -10,10 +10,9 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import app.models  # noqa: F401
 from app.core.config import get_settings
 from app.core.database import Base
-
-# Future M1+ models will be imported here so Base.metadata discovers them.
 
 config = context.config
 
