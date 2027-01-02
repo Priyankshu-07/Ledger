@@ -740,10 +740,19 @@ def test_state_machine_all_entities_and_workflows() -> None:
     with pytest.raises(InvalidStateTransitionError):
         transition_status(InvoiceStatus.APPROVED, InvoiceStatus.DRAFT)
 
-    # Reconciliation forward flow: MATCHED/DISCREPANCY_FOUND -> PENDING_REVIEW -> APPROVED/REJECTED.
+    # Reconciliation forward flow: MATCHED/DISCREPANCY_FOUND -> PENDING_REVIEW -> APPROVED/REJECTED,
+    # or direct human decision from MATCHED/DISCREPANCY_FOUND -> APPROVED/REJECTED.
     assert (
         transition_status(ReconciliationStatus.MATCHED, ReconciliationStatus.PENDING_REVIEW)
         == ReconciliationStatus.PENDING_REVIEW
+    )
+    assert (
+        transition_status(ReconciliationStatus.MATCHED, ReconciliationStatus.APPROVED)
+        == ReconciliationStatus.APPROVED
+    )
+    assert (
+        transition_status(ReconciliationStatus.DISCREPANCY_FOUND, ReconciliationStatus.REJECTED)
+        == ReconciliationStatus.REJECTED
     )
     assert can_transition(ReconciliationStatus.PENDING_REVIEW, ReconciliationStatus.APPROVED) is True
     with pytest.raises(InvalidStateTransitionError):
@@ -752,6 +761,12 @@ def test_state_machine_all_entities_and_workflows() -> None:
         transition_status(ReconciliationStatus.APPROVED, ReconciliationStatus.REJECTED)
     with pytest.raises(InvalidStateTransitionError):
         transition_status(ReconciliationStatus.REJECTED, ReconciliationStatus.APPROVED)
+
+    # POInvoicingStatus supports downward recalculation when a MATCHED invoice is rejected.
+    assert (
+        transition_status(POInvoicingStatus.FULLY_INVOICED, POInvoicingStatus.NOT_INVOICED)
+        == POInvoicingStatus.NOT_INVOICED
+    )
 
     # Match can be corrected from CONFIRMED -> REJECTED prior to financial approval; REJECTED is terminal.
     assert transition_status(MatchStatus.CONFIRMED, MatchStatus.REJECTED) == MatchStatus.REJECTED

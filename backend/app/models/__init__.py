@@ -2,6 +2,7 @@ from app.models.audit_log import AuditLog
 from app.models.credit_note import CreditNote, CreditNoteItem
 from app.models.delivery import DeliveryItem, DeliveryReceipt
 from app.models.document import Document
+from app.models.idempotency import IdempotencyKey
 from app.models.invoice import Invoice, InvoiceItem
 from app.models.job import Job
 from app.models.match import Match
@@ -16,6 +17,7 @@ __all__ = [
     "DeliveryItem",
     "DeliveryReceipt",
     "Document",
+    "IdempotencyKey",
     "Invoice",
     "InvoiceItem",
     "Job",

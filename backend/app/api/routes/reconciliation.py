@@ -4,25 +4,40 @@ import logging
 import uuid
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import desc, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_db
 from app.models import Invoice, Reconciliation
+from app.models.enums import ReconciliationStatus
 from app.schemas.reconciliation import (
+    ApprovalRequest,
+    DecisionResponse,
     DiscrepancyItemResponse,
     ReconciliationDetailResponse,
     ReconciliationDiscrepanciesResponse,
+    RejectionRequest,
+)
+from app.services.approval import (
+    ApprovalServiceError,
+    approve_reconciliation,
+    reject_reconciliation,
 )
 from app.services.reconciliation import ReconciliationConflictError, reconcile_invoice
 
 logger = logging.getLogger("app.reconciliation")
 
 router = APIRouter(prefix="/reconciliations", tags=["reconciliations"])
+
+_REVIEWABLE_STATUSES = (
+    ReconciliationStatus.MATCHED,
+    ReconciliationStatus.DISCREPANCY_FOUND,
+    ReconciliationStatus.PENDING_REVIEW,
+)
 
 
 def _error_response(
@@ -63,6 +78,9 @@ def _to_reconciliation_response(rec: Reconciliation) -> ReconciliationDetailResp
         superseded_by_id=rec.superseded_by_id,
         discrepancy_count=rec.discrepancy_count,
         total_variance_amount=rec.total_variance_amount,
+        reviewed_by=rec.reviewed_by,
+        reviewed_at=rec.reviewed_at,
+        review_reason=rec.review_reason,
         discrepancies=discrepancies,
         comparison_details=details,
         created_at=rec.created_at,
@@ -75,12 +93,16 @@ async def list_reconciliations(
     invoice_id: uuid.UUID | None = Query(default=None),
     document_id: uuid.UUID | None = Query(default=None),
     current_only: bool = Query(default=True),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> list[ReconciliationDetailResponse]:
     stmt = (
         select(Reconciliation)
         .options(selectinload(Reconciliation.delivery_links))
         .order_by(desc(Reconciliation.created_at), desc(Reconciliation.id))
+        .limit(limit)
+        .offset(offset)
     )
     if invoice_id is not None:
         stmt = stmt.where(Reconciliation.invoice_id == invoice_id)
@@ -91,6 +113,28 @@ async def list_reconciliations(
     if current_only:
         stmt = stmt.where(Reconciliation.is_current.is_(True))
 
+    rows = list((await db.execute(stmt)).scalars().all())
+    return [_to_reconciliation_response(r) for r in rows]
+
+
+@router.get("/pending", response_model=list[ReconciliationDetailResponse])
+async def list_pending_reconciliations(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+) -> list[ReconciliationDetailResponse]:
+    """List current reconciliations awaiting human review (oldest first)."""
+    stmt = (
+        select(Reconciliation)
+        .where(
+            Reconciliation.is_current.is_(True),
+            Reconciliation.status.in_(_REVIEWABLE_STATUSES),
+        )
+        .options(selectinload(Reconciliation.delivery_links))
+        .order_by(Reconciliation.created_at.asc(), Reconciliation.id.asc())
+        .limit(limit)
+        .offset(offset)
+    )
     rows = list((await db.execute(stmt)).scalars().all())
     return [_to_reconciliation_response(r) for r in rows]
 
@@ -200,4 +244,99 @@ async def run_invoice_reconciliation(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             "DATABASE_FAILURE",
             "Unable to complete reconciliation",
+        )
+
+
+@router.post(
+    "/{reconciliation_id}/approve",
+    status_code=status.HTTP_200_OK,
+    response_model=DecisionResponse,
+)
+async def approve_reconciliation_endpoint(
+    reconciliation_id: uuid.UUID,
+    payload: ApprovalRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    db: AsyncSession = Depends(get_db),
+) -> DecisionResponse | JSONResponse:
+    if not idempotency_key or not idempotency_key.strip():
+        return _error_response(
+            status.HTTP_400_BAD_REQUEST,
+            "MISSING_IDEMPOTENCY_KEY",
+            "Idempotency-Key header is required",
+        )
+    try:
+        outcome = await approve_reconciliation(
+            db,
+            reconciliation_id=reconciliation_id,
+            idempotency_key=idempotency_key,
+            reviewer=payload.reviewer,
+            reason=payload.reason,
+            override_discrepancies=payload.override_discrepancies,
+        )
+        return JSONResponse(status_code=outcome.status_code, content=outcome.body)
+    except ApprovalServiceError as exc:
+        await db.rollback()
+        return _error_response(exc.status_code, exc.error_code, exc.message)
+    except IntegrityError as exc:
+        await db.rollback()
+        logger.warning("Integrity conflict during approval (%s)", type(exc).__name__)
+        return _error_response(
+            status.HTTP_409_CONFLICT,
+            "APPROVAL_CONFLICT",
+            "Concurrent or duplicate approval blocked by database constraint",
+        )
+    except SQLAlchemyError as exc:
+        await db.rollback()
+        logger.error("Database failure during approval (%s)", type(exc).__name__)
+        return _error_response(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "DATABASE_FAILURE",
+            "Unable to complete approval",
+        )
+
+
+@router.post(
+    "/{reconciliation_id}/reject",
+    status_code=status.HTTP_200_OK,
+    response_model=DecisionResponse,
+)
+async def reject_reconciliation_endpoint(
+    reconciliation_id: uuid.UUID,
+    payload: RejectionRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    db: AsyncSession = Depends(get_db),
+) -> DecisionResponse | JSONResponse:
+    if not idempotency_key or not idempotency_key.strip():
+        return _error_response(
+            status.HTTP_400_BAD_REQUEST,
+            "MISSING_IDEMPOTENCY_KEY",
+            "Idempotency-Key header is required",
+        )
+    try:
+        outcome = await reject_reconciliation(
+            db,
+            reconciliation_id=reconciliation_id,
+            idempotency_key=idempotency_key,
+            reviewer=payload.reviewer,
+            reason=payload.reason,
+        )
+        return JSONResponse(status_code=outcome.status_code, content=outcome.body)
+    except ApprovalServiceError as exc:
+        await db.rollback()
+        return _error_response(exc.status_code, exc.error_code, exc.message)
+    except IntegrityError as exc:
+        await db.rollback()
+        logger.warning("Integrity conflict during rejection (%s)", type(exc).__name__)
+        return _error_response(
+            status.HTTP_409_CONFLICT,
+            "REJECTION_CONFLICT",
+            "Concurrent or duplicate rejection blocked by database constraint",
+        )
+    except SQLAlchemyError as exc:
+        await db.rollback()
+        logger.error("Database failure during rejection (%s)", type(exc).__name__)
+        return _error_response(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "DATABASE_FAILURE",
+            "Unable to complete rejection",
         )

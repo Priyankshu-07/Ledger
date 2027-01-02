@@ -85,10 +85,14 @@ PO_INVOICING_TRANSITIONS: dict[POInvoicingStatus, frozenset[POInvoicingStatus]] 
         POInvoicingStatus.FULLY_INVOICED,
     }),
     POInvoicingStatus.PARTIALLY_INVOICED: frozenset({
+        POInvoicingStatus.NOT_INVOICED,
         POInvoicingStatus.PARTIALLY_INVOICED,
         POInvoicingStatus.FULLY_INVOICED,
     }),
-    POInvoicingStatus.FULLY_INVOICED: frozenset(),
+    POInvoicingStatus.FULLY_INVOICED: frozenset({
+        POInvoicingStatus.NOT_INVOICED,
+        POInvoicingStatus.PARTIALLY_INVOICED,
+    }),
 }
 
 # Overall PO lifecycle supports repeated partial updates and invoice-before-delivery flows.
@@ -125,8 +129,10 @@ PURCHASE_ORDER_TRANSITIONS: dict[PurchaseOrderStatus, frozenset[PurchaseOrderSta
         PurchaseOrderStatus.CLOSED,
     }),
     PurchaseOrderStatus.INVOICED: frozenset({
+        PurchaseOrderStatus.ISSUED,
         PurchaseOrderStatus.PARTIALLY_DELIVERED,
         PurchaseOrderStatus.DELIVERED,
+        PurchaseOrderStatus.PARTIALLY_INVOICED,
         PurchaseOrderStatus.CLOSED,
     }),
     PurchaseOrderStatus.CLOSED: frozenset(),
@@ -186,16 +192,20 @@ MATCH_TRANSITIONS: dict[MatchStatus, frozenset[MatchStatus]] = {
     MatchStatus.REJECTED: frozenset(),
 }
 
-# Deterministic outcomes (MATCHED / DISCREPANCY_FOUND) flow forward into PENDING_REVIEW,
-# where human reviewers finalize APPROVED or REJECTED.
+# Deterministic outcomes (MATCHED / DISCREPANCY_FOUND) can be queued in PENDING_REVIEW
+# or finalized directly by human reviewers into APPROVED or REJECTED.
 RECONCILIATION_TRANSITIONS: dict[ReconciliationStatus, frozenset[ReconciliationStatus]] = {
     ReconciliationStatus.MATCHED: frozenset({
         ReconciliationStatus.PENDING_REVIEW,
         ReconciliationStatus.DISCREPANCY_FOUND,
+        ReconciliationStatus.APPROVED,
+        ReconciliationStatus.REJECTED,
     }),
     ReconciliationStatus.DISCREPANCY_FOUND: frozenset({
         ReconciliationStatus.MATCHED,
         ReconciliationStatus.PENDING_REVIEW,
+        ReconciliationStatus.APPROVED,
+        ReconciliationStatus.REJECTED,
     }),
     ReconciliationStatus.PENDING_REVIEW: frozenset({
         ReconciliationStatus.APPROVED,

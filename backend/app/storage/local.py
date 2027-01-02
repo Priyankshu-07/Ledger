@@ -43,7 +43,7 @@ class LocalStorageBackend(StorageBackend):
     def _ensure_dir(path: Path) -> None:
         try:
             os.makedirs(path, exist_ok=True)
-        except FileExistsError:
+        except OSError:
             if not path.is_dir():
                 raise
 

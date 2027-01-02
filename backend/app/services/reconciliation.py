@@ -197,20 +197,16 @@ async def _refresh_po_fulfilment_status(session: AsyncSession, po: PurchaseOrder
         po.status = _apply_transition(po.status, target_po_status)
 
 
-async def _refresh_po_invoicing_status(session: AsyncSession, po: PurchaseOrder) -> None:
-    if po.invoicing_status == POInvoicingStatus.FULLY_INVOICED:
-        return
-
+async def refresh_po_invoicing_status(session: AsyncSession, po: PurchaseOrder) -> None:
+    """Recompute PO invoicing status from all MATCHED and APPROVED invoices."""
     inv_stmt = (
         select(Invoice)
         .where(Invoice.purchase_order_id == po.id)
         .options(selectinload(Invoice.items))
     )
     invoices = list((await session.execute(inv_stmt)).scalars().all())
-    # Discrepancy-flagged or unverified invoices must not advance PO invoicing status.
+    # Discrepancy-flagged, rejected, or unverified invoices must not advance PO invoicing status.
     verified_invoices = [i for i in invoices if i.status in VALID_FOR_PO_INVOICING_STATUSES]
-    if not verified_invoices:
-        return
 
     invoices_by_po_item: dict[uuid.UUID, list[InvoiceQuantityEntry]] = defaultdict(list)
     for inv in verified_invoices:
@@ -224,7 +220,7 @@ async def _refresh_po_invoicing_status(session: AsyncSession, po: PurchaseOrder)
                     )
                 )
 
-    all_invoiced = True
+    all_invoiced = bool(po.items)
     any_invoiced = False
     for po_item in po.items:
         bal = calculate_po_item_balance(
@@ -244,11 +240,20 @@ async def _refresh_po_invoicing_status(session: AsyncSession, po: PurchaseOrder)
         target_inv = POInvoicingStatus.PARTIALLY_INVOICED
         target_po_status = PurchaseOrderStatus.PARTIALLY_INVOICED
     else:
-        return
+        target_inv = POInvoicingStatus.NOT_INVOICED
+        if po.fulfilment_status == POFulfilmentStatus.FULLY_DELIVERED:
+            target_po_status = PurchaseOrderStatus.DELIVERED
+        elif po.fulfilment_status == POFulfilmentStatus.PARTIALLY_DELIVERED:
+            target_po_status = PurchaseOrderStatus.PARTIALLY_DELIVERED
+        else:
+            target_po_status = PurchaseOrderStatus.ISSUED
 
     po.invoicing_status = _apply_transition(po.invoicing_status, target_inv)
     if po.status not in {PurchaseOrderStatus.CLOSED, PurchaseOrderStatus.CANCELLED}:
         po.status = _apply_transition(po.status, target_po_status)
+
+
+_refresh_po_invoicing_status = refresh_po_invoicing_status
 
 
 async def _supersede_and_insert_reconciliation(
