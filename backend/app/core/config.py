@@ -12,6 +12,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
+REPO_ROOT = BACKEND_DIR.parent
 ENV_FILE = BACKEND_DIR / ".env"
 
 
@@ -55,6 +56,22 @@ class Settings(BaseSettings):
     DB_POOL_TIMEOUT: int = Field(default=30, ge=1)
     DB_POOL_RECYCLE: int = Field(default=1800, ge=0)
     DB_ECHO: bool = False
+
+    # Local filesystem upload storage settings
+    UPLOAD_DIR: Path = Field(default_factory=lambda: REPO_ROOT / "data" / "uploads")
+    UPLOAD_TEMP_DIR: Path | None = None
+    MAX_UPLOAD_SIZE_BYTES: int = Field(default=10 * 1024 * 1024, ge=1)
+    ALLOWED_UPLOAD_EXTENSIONS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [".csv"]
+    )
+    ALLOWED_UPLOAD_MIME_TYPES: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "text/csv",
+            "application/csv",
+            "application/vnd.ms-excel",
+            "text/plain",
+        ]
+    )
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
