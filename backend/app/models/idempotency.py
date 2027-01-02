@@ -36,6 +36,7 @@ class IdempotencyKey(UUIDPrimaryKeyMixin, Base):
         nullable=False,
         server_default=func.now(),
     )
+    # Intended for future M4/M7 TTL pruning; replay semantics remain active until pruned.
     expires_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

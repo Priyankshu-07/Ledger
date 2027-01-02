@@ -459,3 +459,275 @@ async def test_concurrent_approvals_rejections_and_atomic_rollback(
         assert rec.status == ReconciliationStatus.MATCHED
         assert inv.status == InvoiceStatus.MATCHED
         assert key_row is None
+
+
+async def test_404_decisions_po_recalculation_and_pending_audit_pagination(
+    isolated_m3_env: tuple[httpx.AsyncClient, async_sessionmaker[AsyncSession]],
+) -> None:
+    client, session_factory = isolated_m3_env
+
+    # 1. 404 on approving or rejecting a nonexistent reconciliation
+    missing_id = uuid.uuid4()
+    nf_approve = await client.post(
+        f"/api/v1/reconciliations/{missing_id}/approve",
+        headers={"Idempotency-Key": f"nf-a-{uuid.uuid4().hex}"},
+        json={"reviewer": "alice"},
+    )
+    assert nf_approve.status_code == 404
+    assert nf_approve.json()["error"] == "RECONCILIATION_NOT_FOUND"
+
+    nf_reject = await client.post(
+        f"/api/v1/reconciliations/{missing_id}/reject",
+        headers={"Idempotency-Key": f"nf-r-{uuid.uuid4().hex}"},
+        json={"reviewer": "alice", "reason": "Does not exist"},
+    )
+    assert nf_reject.status_code == 404
+    assert nf_reject.json()["error"] == "RECONCILIATION_NOT_FOUND"
+
+    # 2. Rejecting the only MATCHED invoice on a PARTIALLY_INVOICED PO with NOT_DELIVERED -> ISSUED
+    async with session_factory() as s:
+        vendor = Vendor(vendor_name=f"RevPO Vendor {uuid.uuid4().hex[:6]}", default_currency="INR")
+        s.add(vendor)
+        await s.flush()
+
+        po_undeliv = PurchaseOrder(
+            vendor_id=vendor.id,
+            po_number=f"PO-REV-{uuid.uuid4().hex[:6]}",
+            order_date=date(2027, 1, 1),
+            fulfilment_status=POFulfilmentStatus.NOT_DELIVERED,
+            invoicing_status=POInvoicingStatus.PARTIALLY_INVOICED,
+            status=PurchaseOrderStatus.PARTIALLY_INVOICED,
+            subtotal=Decimal("1000"),
+            tax_amount=Decimal("0"),
+            total_amount=Decimal("1000"),
+            base_subtotal=Decimal("1000"),
+            base_tax_amount=Decimal("0"),
+            base_total_amount=Decimal("1000"),
+            items=[
+                PurchaseOrderItem(
+                    line_number=1,
+                    sku="REV-1",
+                    description="Item",
+                    ordered_quantity=Decimal("10"),
+                    unit_price=Decimal("100"),
+                    tax_rate=Decimal("0"),
+                    line_subtotal=Decimal("1000"),
+                    tax_amount=Decimal("0"),
+                    line_total=Decimal("1000"),
+                )
+            ],
+        )
+        s.add(po_undeliv)
+        await s.flush()
+
+        inv_only = Invoice(
+            vendor_id=vendor.id,
+            purchase_order_id=po_undeliv.id,
+            invoice_number=f"INV-REV-{uuid.uuid4().hex[:6]}",
+            po_number_ref=po_undeliv.po_number,
+            invoice_date=date(2027, 1, 2),
+            status=InvoiceStatus.MATCHED,
+            subtotal=Decimal("500"),
+            tax_amount=Decimal("0"),
+            total_amount=Decimal("500"),
+            base_subtotal=Decimal("500"),
+            base_tax_amount=Decimal("0"),
+            base_total_amount=Decimal("500"),
+            items=[
+                InvoiceItem(
+                    purchase_order_item_id=po_undeliv.items[0].id,
+                    line_number=1,
+                    sku="REV-1",
+                    description="Item",
+                    invoiced_quantity=Decimal("5"),
+                    unit_price=Decimal("100"),
+                    tax_rate=Decimal("0"),
+                    line_subtotal=Decimal("500"),
+                    tax_amount=Decimal("0"),
+                    line_total=Decimal("500"),
+                )
+            ],
+        )
+        s.add(inv_only)
+        await s.flush()
+        rec_only = Reconciliation(
+            purchase_order_id=po_undeliv.id,
+            invoice_id=inv_only.id,
+            status=ReconciliationStatus.PENDING_REVIEW,
+            is_financially_valid=True,
+            is_current=True,
+        )
+        s.add(rec_only)
+        await s.commit()
+        po_undeliv_id, rec_only_id = po_undeliv.id, rec_only.id
+
+    # Verify PENDING_REVIEW appears in /pending
+    pending_list = (await client.get("/api/v1/reconciliations/pending")).json()
+    assert any(r["id"] == str(rec_only_id) and r["status"] == "PENDING_REVIEW" for r in pending_list)
+
+    rej_only = await client.post(
+        f"/api/v1/reconciliations/{rec_only_id}/reject",
+        headers={"Idempotency-Key": f"rej-only-{uuid.uuid4().hex}"},
+        json={"reviewer": "alice", "reason": "No delivery received"},
+    )
+    assert rej_only.status_code == 200
+    async with session_factory() as s:
+        po_check = (await s.execute(select(PurchaseOrder).where(PurchaseOrder.id == po_undeliv_id))).scalar_one()
+        assert po_check.invoicing_status == POInvoicingStatus.NOT_INVOICED
+        assert po_check.status == PurchaseOrderStatus.ISSUED
+
+    # 3. Rejecting 1 of 2 MATCHED split invoices reverts FULLY_INVOICED -> PARTIALLY_INVOICED
+    async with session_factory() as s:
+        vendor2 = Vendor(vendor_name=f"SplitPO Vendor {uuid.uuid4().hex[:6]}", default_currency="INR")
+        s.add(vendor2)
+        await s.flush()
+
+        po_split = PurchaseOrder(
+            vendor_id=vendor2.id,
+            po_number=f"PO-SPL-{uuid.uuid4().hex[:6]}",
+            order_date=date(2027, 1, 1),
+            fulfilment_status=POFulfilmentStatus.FULLY_DELIVERED,
+            status=PurchaseOrderStatus.DELIVERED,
+            subtotal=Decimal("1000"),
+            tax_amount=Decimal("0"),
+            total_amount=Decimal("1000"),
+            base_subtotal=Decimal("1000"),
+            base_tax_amount=Decimal("0"),
+            base_total_amount=Decimal("1000"),
+            items=[
+                PurchaseOrderItem(
+                    line_number=1,
+                    sku="SPL-1",
+                    description="Split Item",
+                    ordered_quantity=Decimal("10"),
+                    unit_price=Decimal("100"),
+                    tax_rate=Decimal("0"),
+                    line_subtotal=Decimal("1000"),
+                    tax_amount=Decimal("0"),
+                    line_total=Decimal("1000"),
+                )
+            ],
+        )
+        s.add(po_split)
+        await s.flush()
+
+        dr_split = DeliveryReceipt(
+            vendor_id=vendor2.id,
+            purchase_order_id=po_split.id,
+            delivery_number=f"DR-SPL-{uuid.uuid4().hex[:6]}",
+            po_number_ref=po_split.po_number,
+            delivery_date=date(2027, 1, 1),
+            items=[
+                DeliveryItem(
+                    purchase_order_item_id=po_split.items[0].id,
+                    line_number=1,
+                    sku="SPL-1",
+                    description="Split Item",
+                    received_quantity=Decimal("10"),
+                )
+            ],
+        )
+        s.add(dr_split)
+        await s.flush()
+
+        inv_a = Invoice(
+            vendor_id=vendor2.id,
+            purchase_order_id=po_split.id,
+            invoice_number=f"INV-A-{uuid.uuid4().hex[:6]}",
+            po_number_ref=po_split.po_number,
+            invoice_date=date(2027, 1, 2),
+            subtotal=Decimal("400"),
+            tax_amount=Decimal("0"),
+            total_amount=Decimal("400"),
+            base_subtotal=Decimal("400"),
+            base_tax_amount=Decimal("0"),
+            base_total_amount=Decimal("400"),
+            items=[
+                InvoiceItem(
+                    purchase_order_item_id=po_split.items[0].id,
+                    line_number=1,
+                    sku="SPL-1",
+                    description="Split Item",
+                    invoiced_quantity=Decimal("4"),
+                    unit_price=Decimal("100"),
+                    tax_rate=Decimal("0"),
+                    line_subtotal=Decimal("400"),
+                    tax_amount=Decimal("0"),
+                    line_total=Decimal("400"),
+                )
+            ],
+        )
+        inv_b = Invoice(
+            vendor_id=vendor2.id,
+            purchase_order_id=po_split.id,
+            invoice_number=f"INV-B-{uuid.uuid4().hex[:6]}",
+            po_number_ref=po_split.po_number,
+            invoice_date=date(2027, 1, 3),
+            subtotal=Decimal("600"),
+            tax_amount=Decimal("0"),
+            total_amount=Decimal("600"),
+            base_subtotal=Decimal("600"),
+            base_tax_amount=Decimal("0"),
+            base_total_amount=Decimal("600"),
+            items=[
+                InvoiceItem(
+                    purchase_order_item_id=po_split.items[0].id,
+                    line_number=1,
+                    sku="SPL-1",
+                    description="Split Item",
+                    invoiced_quantity=Decimal("6"),
+                    unit_price=Decimal("100"),
+                    tax_rate=Decimal("0"),
+                    line_subtotal=Decimal("600"),
+                    tax_amount=Decimal("0"),
+                    line_total=Decimal("600"),
+                )
+            ],
+        )
+        s.add_all([inv_a, inv_b])
+        await s.flush()
+        rec_a = await reconcile_invoice(s, inv_a)
+        rec_b = await reconcile_invoice(s, inv_b)
+        await s.commit()
+        po_split_id, rec_a_id, rec_b_id = po_split.id, rec_a.id, rec_b.id
+
+    # Pending pagination checks
+    p_page1 = (await client.get("/api/v1/reconciliations/pending?limit=1&offset=0")).json()
+    p_page2 = (await client.get("/api/v1/reconciliations/pending?limit=1&offset=1")).json()
+    assert len(p_page1) == 1
+    assert len(p_page2) == 1
+    assert p_page1[0]["id"] != p_page2[0]["id"]
+
+    # Approve rec_a, reject rec_b -> PO reverts FULLY_INVOICED -> PARTIALLY_INVOICED
+    assert (
+        await client.post(
+            f"/api/v1/reconciliations/{rec_a_id}/approve",
+            headers={"Idempotency-Key": f"app-a-{uuid.uuid4().hex}"},
+            json={"reviewer": "alice"},
+        )
+    ).status_code == 200
+    assert (
+        await client.post(
+            f"/api/v1/reconciliations/{rec_b_id}/reject",
+            headers={"Idempotency-Key": f"rej-b-{uuid.uuid4().hex}"},
+            json={"reviewer": "alice", "reason": "Incorrect batch"},
+        )
+    ).status_code == 200
+
+    async with session_factory() as s:
+        po_s = (await s.execute(select(PurchaseOrder).where(PurchaseOrder.id == po_split_id))).scalar_one()
+        assert po_s.invoicing_status == POInvoicingStatus.PARTIALLY_INVOICED
+        assert po_s.status == PurchaseOrderStatus.PARTIALLY_INVOICED
+
+    # 4. Audit-logs action filtering and pagination
+    all_audits = (await client.get("/api/v1/audit-logs?limit=10&offset=0")).json()
+    assert len(all_audits) == 3
+    rej_audits = (await client.get("/api/v1/audit-logs?action=REJECT_RECONCILIATION")).json()
+    assert len(rej_audits) == 2
+    assert all(a["action"] == "REJECT_RECONCILIATION" for a in rej_audits)
+
+    a_page1 = (await client.get("/api/v1/audit-logs?limit=1&offset=0")).json()
+    a_page2 = (await client.get("/api/v1/audit-logs?limit=1&offset=1")).json()
+    assert len(a_page1) == 1
+    assert len(a_page2) == 1
+    assert a_page1[0]["id"] != a_page2[0]["id"]

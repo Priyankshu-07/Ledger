@@ -716,7 +716,8 @@ def test_state_machine_all_entities_and_workflows() -> None:
         == POInvoicingStatus.FULLY_INVOICED
     )
 
-    # Overall PO status supports invoice-before-delivery and repeated partial updates.
+    # Overall PO status supports invoice-before-delivery, repeated partial updates,
+    # and reverting PARTIALLY_INVOICED -> ISSUED if its only invoice is rejected.
     assert (
         transition_status(PurchaseOrderStatus.PARTIALLY_INVOICED, PurchaseOrderStatus.PARTIALLY_DELIVERED)
         == PurchaseOrderStatus.PARTIALLY_DELIVERED
@@ -724,6 +725,10 @@ def test_state_machine_all_entities_and_workflows() -> None:
     assert (
         transition_status(PurchaseOrderStatus.PARTIALLY_INVOICED, PurchaseOrderStatus.PARTIALLY_INVOICED)
         == PurchaseOrderStatus.PARTIALLY_INVOICED
+    )
+    assert (
+        transition_status(PurchaseOrderStatus.PARTIALLY_INVOICED, PurchaseOrderStatus.ISSUED)
+        == PurchaseOrderStatus.ISSUED
     )
 
     # Invoice cannot bypass verification to approve directly, but can recover from discrepancy.

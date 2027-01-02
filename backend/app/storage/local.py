@@ -31,11 +31,19 @@ class LocalStorageBackend(StorageBackend):
         self.base_dir = Path(base_dir).resolve()
         self.temp_dir = Path(temp_dir).resolve() if temp_dir is not None else (self.base_dir / ".tmp")
 
+    @staticmethod
+    def _strip_win_extended_prefix(path: Path) -> Path:
+        raw = str(path)
+        if raw.startswith("\\\\?\\") and not raw.startswith("\\\\?\\UNC\\"):
+            return Path(raw[4:])
+        return path
+
     def _resolve_safe(self, root: Path, key: str) -> Path:
         if not key or key.startswith(("/", "\\")) or ".." in Path(key).parts:
             raise StorageError("Invalid storage key")
-        target = (root / key).resolve()
-        if not target.is_relative_to(root):
+        root_norm = self._strip_win_extended_prefix(root.resolve())
+        target = self._strip_win_extended_prefix((root_norm / key).resolve())
+        if not target.is_relative_to(root_norm):
             raise StorageError("Storage path escapes configured root")
         return target
 

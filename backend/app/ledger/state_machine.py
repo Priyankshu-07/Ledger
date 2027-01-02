@@ -122,6 +122,7 @@ PURCHASE_ORDER_TRANSITIONS: dict[PurchaseOrderStatus, frozenset[PurchaseOrderSta
         PurchaseOrderStatus.CLOSED,
     }),
     PurchaseOrderStatus.PARTIALLY_INVOICED: frozenset({
+        PurchaseOrderStatus.ISSUED,
         PurchaseOrderStatus.PARTIALLY_INVOICED,
         PurchaseOrderStatus.PARTIALLY_DELIVERED,
         PurchaseOrderStatus.DELIVERED,
