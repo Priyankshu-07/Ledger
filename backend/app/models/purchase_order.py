@@ -10,16 +10,18 @@ from sqlalchemy import (
     Date,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
-from app.models.enums import PurchaseOrderStatus
+from app.models.enums import POFulfilmentStatus, POInvoicingStatus, PurchaseOrderStatus
 from app.models.mixins import (
     MONEY_PRECISION,
     QUANTITY_PRECISION,
@@ -41,8 +43,18 @@ class PurchaseOrder(UUIDPrimaryKeyMixin, TimestampMixin, FXSnapshotMixin, Base):
     __tablename__ = "purchase_orders"
     __table_args__ = (
         UniqueConstraint("vendor_id", "po_number", name="uq_purchase_orders_vendor_po_number"),
+        Index(
+            "uq_purchase_orders_vendor_po_number_norm",
+            "vendor_id",
+            text("upper(regexp_replace(btrim(po_number), '\\s+', ' ', 'g'))"),
+            unique=True,
+        ),
         CheckConstraint("char_length(trim(po_number)) > 0", name="po_number_not_blank"),
         CheckConstraint("fx_rate > 0", name="fx_rate_positive"),
+        CheckConstraint(
+            "currency <> base_currency OR fx_rate = 1",
+            name="fx_rate_unity_same_currency",
+        ),
         CheckConstraint(
             "char_length(currency) = 3 AND currency = upper(currency)",
             name="currency_iso",
@@ -78,6 +90,20 @@ class PurchaseOrder(UUIDPrimaryKeyMixin, TimestampMixin, FXSnapshotMixin, Base):
         Enum(PurchaseOrderStatus, name="purchase_order_status_enum"),
         nullable=False,
         default=PurchaseOrderStatus.ISSUED,
+        index=True,
+    )
+    fulfilment_status: Mapped[POFulfilmentStatus] = mapped_column(
+        Enum(POFulfilmentStatus, name="po_fulfilment_status_enum"),
+        nullable=False,
+        default=POFulfilmentStatus.NOT_DELIVERED,
+        server_default=POFulfilmentStatus.NOT_DELIVERED.value,
+        index=True,
+    )
+    invoicing_status: Mapped[POInvoicingStatus] = mapped_column(
+        Enum(POInvoicingStatus, name="po_invoicing_status_enum"),
+        nullable=False,
+        default=POInvoicingStatus.NOT_INVOICED,
+        server_default=POInvoicingStatus.NOT_INVOICED.value,
         index=True,
     )
 

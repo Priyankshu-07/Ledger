@@ -4,7 +4,7 @@ import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import CheckConstraint, Enum, ForeignKey, UniqueConstraint
+from sqlalchemy import CheckConstraint, Enum, ForeignKey, Index, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -26,6 +26,13 @@ class Match(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "source_document_id",
             "candidate_document_id",
             name="uq_matches_source_candidate",
+        ),
+        # Canonical pair index blocks reversed duplicates (A,B) and (B,A) while keeping direction intact.
+        Index(
+            "uq_matches_canonical_pair",
+            text("least(source_document_id, candidate_document_id)"),
+            text("greatest(source_document_id, candidate_document_id)"),
+            unique=True,
         ),
         CheckConstraint(
             "source_document_id <> candidate_document_id",

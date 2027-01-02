@@ -6,16 +6,26 @@ from collections.abc import Sequence, Set as AbstractSet
 from dataclasses import dataclass
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def normalize_doc_number(value: str) -> str:
-    """Normalize document numbers for comparison without altering stored strings."""
+    """Normalize document numbers identically to PostgreSQL functional unique indexes."""
     if not isinstance(value, str):
         raise TypeError("Document number must be a string")
     collapsed = _WHITESPACE_RE.sub(" ", value.strip())
     if not collapsed:
         raise ValueError("Document number cannot be blank")
     return collapsed.upper()
+
+
+def normalize_sha256(file_hash: str) -> str:
+    if not isinstance(file_hash, str):
+        raise TypeError("file_hash must be a string")
+    normalized = file_hash.strip().lower()
+    if not _SHA256_HEX_RE.match(normalized):
+        raise ValueError("file_hash must be a 64-character hexadecimal SHA-256 digest")
+    return normalized
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +57,5 @@ def find_duplicate_vendor_documents(
 
 def is_duplicate_file_hash(file_hash: str, existing_hashes: AbstractSet[str]) -> bool:
     """Check SHA-256 raw file deduplication separately from business-level duplicates."""
-    normalized = file_hash.strip().lower()
-    if len(normalized) != 64:
-        raise ValueError("file_hash must be a 64-character SHA-256 hex digest")
-    return normalized in {h.strip().lower() for h in existing_hashes}
+    target = normalize_sha256(file_hash)
+    return target in {normalize_sha256(h) for h in existing_hashes}

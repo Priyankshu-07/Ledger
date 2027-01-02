@@ -10,10 +10,12 @@ from sqlalchemy import (
     Date,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -43,11 +45,21 @@ class CreditNote(UUIDPrimaryKeyMixin, TimestampMixin, FXSnapshotMixin, Base):
             "credit_note_number",
             name="uq_credit_notes_vendor_credit_note_number",
         ),
+        Index(
+            "uq_credit_notes_vendor_credit_note_number_norm",
+            "vendor_id",
+            text("upper(regexp_replace(btrim(credit_note_number), '\\s+', ' ', 'g'))"),
+            unique=True,
+        ),
         CheckConstraint(
             "char_length(trim(credit_note_number)) > 0",
             name="credit_note_number_not_blank",
         ),
         CheckConstraint("fx_rate > 0", name="fx_rate_positive"),
+        CheckConstraint(
+            "currency <> base_currency OR fx_rate = 1",
+            name="fx_rate_unity_same_currency",
+        ),
         CheckConstraint(
             "char_length(currency) = 3 AND currency = upper(currency)",
             name="currency_iso",

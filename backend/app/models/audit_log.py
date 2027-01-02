@@ -13,7 +13,11 @@ from app.models.mixins import UUIDPrimaryKeyMixin
 
 
 class AuditLog(UUIDPrimaryKeyMixin, Base):
-    """Append-only audit trail; DB triggers block UPDATE and DELETE."""
+    """Append-only audit trail; DB triggers block UPDATE, DELETE, and TRUNCATE.
+
+    Note: PostgreSQL superusers / table owners can disable triggers; production
+    deployments should use a least-privilege app role without DDL privileges.
+    """
 
     __tablename__ = "audit_logs"
     __table_args__ = (

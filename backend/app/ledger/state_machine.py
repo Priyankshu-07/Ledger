@@ -4,10 +4,13 @@ from enum import StrEnum
 
 from app.models.enums import (
     CreditNoteStatus,
+    DeliveryStatus,
     DocumentProcessingStatus,
     InvoiceStatus,
     JobStatus,
     MatchStatus,
+    POFulfilmentStatus,
+    POInvoicingStatus,
     PurchaseOrderStatus,
     ReconciliationStatus,
 )
@@ -43,6 +46,52 @@ DOCUMENT_PROCESSING_TRANSITIONS: dict[DocumentProcessingStatus, frozenset[Docume
     }),
 }
 
+DELIVERY_TRANSITIONS: dict[DeliveryStatus, frozenset[DeliveryStatus]] = {
+    DeliveryStatus.RECORDED: frozenset({
+        DeliveryStatus.VERIFIED,
+        DeliveryStatus.DISPUTED,
+        DeliveryStatus.CANCELLED,
+    }),
+    DeliveryStatus.VERIFIED: frozenset({
+        DeliveryStatus.DISPUTED,
+    }),
+    DeliveryStatus.DISPUTED: frozenset({
+        DeliveryStatus.VERIFIED,
+        DeliveryStatus.CANCELLED,
+    }),
+    DeliveryStatus.CANCELLED: frozenset(),
+}
+
+# Separate PO fulfilment and invoicing tracks avoid ambiguity when deliveries
+# and split invoices arrive independently or out of order.
+PO_FULFILMENT_TRANSITIONS: dict[POFulfilmentStatus, frozenset[POFulfilmentStatus]] = {
+    POFulfilmentStatus.NOT_DELIVERED: frozenset({
+        POFulfilmentStatus.PARTIALLY_DELIVERED,
+        POFulfilmentStatus.FULLY_DELIVERED,
+        POFulfilmentStatus.SHORT_CLOSED,
+    }),
+    POFulfilmentStatus.PARTIALLY_DELIVERED: frozenset({
+        POFulfilmentStatus.PARTIALLY_DELIVERED,
+        POFulfilmentStatus.FULLY_DELIVERED,
+        POFulfilmentStatus.SHORT_CLOSED,
+    }),
+    POFulfilmentStatus.FULLY_DELIVERED: frozenset(),
+    POFulfilmentStatus.SHORT_CLOSED: frozenset(),
+}
+
+PO_INVOICING_TRANSITIONS: dict[POInvoicingStatus, frozenset[POInvoicingStatus]] = {
+    POInvoicingStatus.NOT_INVOICED: frozenset({
+        POInvoicingStatus.PARTIALLY_INVOICED,
+        POInvoicingStatus.FULLY_INVOICED,
+    }),
+    POInvoicingStatus.PARTIALLY_INVOICED: frozenset({
+        POInvoicingStatus.PARTIALLY_INVOICED,
+        POInvoicingStatus.FULLY_INVOICED,
+    }),
+    POInvoicingStatus.FULLY_INVOICED: frozenset(),
+}
+
+# Overall PO lifecycle supports repeated partial updates and invoice-before-delivery flows.
 PURCHASE_ORDER_TRANSITIONS: dict[PurchaseOrderStatus, frozenset[PurchaseOrderStatus]] = {
     PurchaseOrderStatus.DRAFT: frozenset({
         PurchaseOrderStatus.ISSUED,
@@ -53,9 +102,11 @@ PURCHASE_ORDER_TRANSITIONS: dict[PurchaseOrderStatus, frozenset[PurchaseOrderSta
         PurchaseOrderStatus.DELIVERED,
         PurchaseOrderStatus.PARTIALLY_INVOICED,
         PurchaseOrderStatus.INVOICED,
+        PurchaseOrderStatus.CLOSED,
         PurchaseOrderStatus.CANCELLED,
     }),
     PurchaseOrderStatus.PARTIALLY_DELIVERED: frozenset({
+        PurchaseOrderStatus.PARTIALLY_DELIVERED,
         PurchaseOrderStatus.DELIVERED,
         PurchaseOrderStatus.PARTIALLY_INVOICED,
         PurchaseOrderStatus.INVOICED,
@@ -67,16 +118,22 @@ PURCHASE_ORDER_TRANSITIONS: dict[PurchaseOrderStatus, frozenset[PurchaseOrderSta
         PurchaseOrderStatus.CLOSED,
     }),
     PurchaseOrderStatus.PARTIALLY_INVOICED: frozenset({
+        PurchaseOrderStatus.PARTIALLY_INVOICED,
+        PurchaseOrderStatus.PARTIALLY_DELIVERED,
+        PurchaseOrderStatus.DELIVERED,
         PurchaseOrderStatus.INVOICED,
         PurchaseOrderStatus.CLOSED,
     }),
     PurchaseOrderStatus.INVOICED: frozenset({
+        PurchaseOrderStatus.PARTIALLY_DELIVERED,
+        PurchaseOrderStatus.DELIVERED,
         PurchaseOrderStatus.CLOSED,
     }),
     PurchaseOrderStatus.CLOSED: frozenset(),
     PurchaseOrderStatus.CANCELLED: frozenset(),
 }
 
+# Invoices must pass through deterministic verification before approval or rejection.
 INVOICE_TRANSITIONS: dict[InvoiceStatus, frozenset[InvoiceStatus]] = {
     InvoiceStatus.DRAFT: frozenset({
         InvoiceStatus.PENDING_VERIFICATION,
@@ -85,8 +142,6 @@ INVOICE_TRANSITIONS: dict[InvoiceStatus, frozenset[InvoiceStatus]] = {
     InvoiceStatus.PENDING_VERIFICATION: frozenset({
         InvoiceStatus.MATCHED,
         InvoiceStatus.DISCREPANCY_DETECTED,
-        InvoiceStatus.APPROVED,
-        InvoiceStatus.REJECTED,
         InvoiceStatus.CANCELLED,
     }),
     InvoiceStatus.MATCHED: frozenset({
@@ -96,8 +151,10 @@ INVOICE_TRANSITIONS: dict[InvoiceStatus, frozenset[InvoiceStatus]] = {
     }),
     InvoiceStatus.DISCREPANCY_DETECTED: frozenset({
         InvoiceStatus.PENDING_VERIFICATION,
+        InvoiceStatus.MATCHED,
         InvoiceStatus.APPROVED,
         InvoiceStatus.REJECTED,
+        InvoiceStatus.CANCELLED,
     }),
     InvoiceStatus.APPROVED: frozenset(),
     InvoiceStatus.REJECTED: frozenset(),
@@ -117,30 +174,30 @@ CREDIT_NOTE_TRANSITIONS: dict[CreditNoteStatus, frozenset[CreditNoteStatus]] = {
     CreditNoteStatus.CANCELLED: frozenset(),
 }
 
+# Confirmed matches can still be rejected before financial approval if an error is caught.
 MATCH_TRANSITIONS: dict[MatchStatus, frozenset[MatchStatus]] = {
     MatchStatus.PROPOSED: frozenset({
         MatchStatus.CONFIRMED,
         MatchStatus.REJECTED,
     }),
-    MatchStatus.CONFIRMED: frozenset(),
+    MatchStatus.CONFIRMED: frozenset({
+        MatchStatus.REJECTED,
+    }),
     MatchStatus.REJECTED: frozenset(),
 }
 
+# Deterministic outcomes (MATCHED / DISCREPANCY_FOUND) flow forward into PENDING_REVIEW,
+# where human reviewers finalize APPROVED or REJECTED.
 RECONCILIATION_TRANSITIONS: dict[ReconciliationStatus, frozenset[ReconciliationStatus]] = {
-    ReconciliationStatus.PENDING_REVIEW: frozenset({
-        ReconciliationStatus.MATCHED,
-        ReconciliationStatus.DISCREPANCY_FOUND,
-        ReconciliationStatus.APPROVED,
-        ReconciliationStatus.REJECTED,
-    }),
     ReconciliationStatus.MATCHED: frozenset({
         ReconciliationStatus.PENDING_REVIEW,
         ReconciliationStatus.DISCREPANCY_FOUND,
-        ReconciliationStatus.APPROVED,
-        ReconciliationStatus.REJECTED,
     }),
     ReconciliationStatus.DISCREPANCY_FOUND: frozenset({
+        ReconciliationStatus.MATCHED,
         ReconciliationStatus.PENDING_REVIEW,
+    }),
+    ReconciliationStatus.PENDING_REVIEW: frozenset({
         ReconciliationStatus.APPROVED,
         ReconciliationStatus.REJECTED,
     }),
@@ -170,6 +227,9 @@ JOB_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
 
 _TRANSITION_REGISTRY: dict[type[StrEnum], tuple[str, dict[StrEnum, frozenset[StrEnum]]]] = {
     DocumentProcessingStatus: ("document", DOCUMENT_PROCESSING_TRANSITIONS),  # type: ignore[dict-item]
+    DeliveryStatus: ("delivery", DELIVERY_TRANSITIONS),  # type: ignore[dict-item]
+    POFulfilmentStatus: ("po_fulfilment", PO_FULFILMENT_TRANSITIONS),  # type: ignore[dict-item]
+    POInvoicingStatus: ("po_invoicing", PO_INVOICING_TRANSITIONS),  # type: ignore[dict-item]
     PurchaseOrderStatus: ("purchase_order", PURCHASE_ORDER_TRANSITIONS),  # type: ignore[dict-item]
     InvoiceStatus: ("invoice", INVOICE_TRANSITIONS),  # type: ignore[dict-item]
     CreditNoteStatus: ("credit_note", CREDIT_NOTE_TRANSITIONS),  # type: ignore[dict-item]

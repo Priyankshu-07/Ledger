@@ -6,7 +6,7 @@ from app.models.invoice import Invoice, InvoiceItem
 from app.models.job import Job
 from app.models.match import Match
 from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
-from app.models.reconciliation import Reconciliation
+from app.models.reconciliation import Reconciliation, ReconciliationDelivery
 from app.models.vendor import Vendor
 
 __all__ = [
@@ -23,5 +23,6 @@ __all__ = [
     "PurchaseOrder",
     "PurchaseOrderItem",
     "Reconciliation",
+    "ReconciliationDelivery",
     "Vendor",
 ]

@@ -10,10 +10,12 @@ from sqlalchemy import (
     Date,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -42,8 +44,18 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, FXSnapshotMixin, Base):
     __table_args__ = (
         # Business-level uniqueness is vendor-scoped, separate from raw file SHA-256 hashes.
         UniqueConstraint("vendor_id", "invoice_number", name="uq_invoices_vendor_invoice_number"),
+        Index(
+            "uq_invoices_vendor_invoice_number_norm",
+            "vendor_id",
+            text("upper(regexp_replace(btrim(invoice_number), '\\s+', ' ', 'g'))"),
+            unique=True,
+        ),
         CheckConstraint("char_length(trim(invoice_number)) > 0", name="invoice_number_not_blank"),
         CheckConstraint("fx_rate > 0", name="fx_rate_positive"),
+        CheckConstraint(
+            "currency <> base_currency OR fx_rate = 1",
+            name="fx_rate_unity_same_currency",
+        ),
         CheckConstraint(
             "char_length(currency) = 3 AND currency = upper(currency)",
             name="currency_iso",

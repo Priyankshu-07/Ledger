@@ -27,6 +27,7 @@ from app.models import (
     PurchaseOrder,
     PurchaseOrderItem,
     Reconciliation,
+    ReconciliationDelivery,
     Vendor,
 )
 from app.models.enums import (
@@ -34,6 +35,8 @@ from app.models.enums import (
     JobStatus,
     MatchMethod,
     MatchStatus,
+    POFulfilmentStatus,
+    POInvoicingStatus,
     ReconciliationStatus,
 )
 
@@ -113,6 +116,8 @@ async def test_full_relational_graph_partial_deliveries_split_invoices_and_preci
         document_id=po_doc.id,
         po_number="PO-100",
         order_date=date(2027, 1, 1),
+        fulfilment_status=POFulfilmentStatus.PARTIALLY_DELIVERED,
+        invoicing_status=POInvoicingStatus.PARTIALLY_INVOICED,
         currency="USD",
         base_currency="INR",
         fx_rate=Decimal("83.45678912"),
@@ -140,7 +145,6 @@ async def test_full_relational_graph_partial_deliveries_split_invoices_and_preci
     db_session.add(po)
     await db_session.flush()
 
-    # Two partial delivery receipts for one PO
     dr1 = DeliveryReceipt(
         vendor_id=vendor.id,
         purchase_order_id=po.id,
@@ -153,6 +157,7 @@ async def test_full_relational_graph_partial_deliveries_split_invoices_and_preci
                 sku="LAP-5440",
                 description="Dell Latitude Laptop",
                 received_quantity=Decimal("40.0000"),
+                damaged_quantity=Decimal("2.0000"),
             )
         ],
     )
@@ -173,7 +178,6 @@ async def test_full_relational_graph_partial_deliveries_split_invoices_and_preci
     )
     db_session.add_all([dr1, dr2])
 
-    # Two split invoices referencing the same PO
     inv1 = Invoice(
         vendor_id=vendor.id,
         purchase_order_id=po.id,
@@ -267,20 +271,46 @@ async def test_full_relational_graph_partial_deliveries_split_invoices_and_preci
     rec = Reconciliation(
         purchase_order_id=po.id,
         invoice_id=inv1.id,
-        delivery_receipt_id=dr1.id,
         match_id=match.id,
         status=ReconciliationStatus.PENDING_REVIEW,
         is_financially_valid=True,
         discrepancy_count=0,
         total_variance_amount=Decimal("0.0000"),
     )
+    db_session.add(rec)
+    await db_session.flush()
+
+    # Associate multiple partial delivery receipts with one reconciliation.
+    db_session.add_all(
+        [
+            ReconciliationDelivery(reconciliation_id=rec.id, delivery_receipt_id=dr1.id),
+            ReconciliationDelivery(reconciliation_id=rec.id, delivery_receipt_id=dr2.id),
+        ]
+    )
     job = Job(
         document_id=inv1_doc.id,
         job_type="PARSE_CSV",
         status=JobStatus.PENDING,
     )
-    db_session.add_all([rec, job])
+    db_session.add(job)
     await db_session.flush()
+
+    # Duplicate reconciliation-delivery link must fail.
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                ReconciliationDelivery(reconciliation_id=rec.id, delivery_receipt_id=dr1.id)
+            )
+            await db_session.flush()
+
+    fetched_rec = (
+        await db_session.execute(
+            select(Reconciliation)
+            .where(Reconciliation.id == rec.id)
+            .options(selectinload(Reconciliation.delivery_receipts))
+        )
+    ).scalar_one()
+    assert len(fetched_rec.delivery_receipts) == 2
 
     fetched_po = (
         await db_session.execute(
@@ -296,12 +326,14 @@ async def test_full_relational_graph_partial_deliveries_split_invoices_and_preci
 
     assert len(fetched_po.delivery_receipts) == 2
     assert len(fetched_po.invoices) == 2
+    assert fetched_po.fulfilment_status == POFulfilmentStatus.PARTIALLY_DELIVERED
+    assert fetched_po.invoicing_status == POInvoicingStatus.PARTIALLY_INVOICED
     assert fetched_po.fx_rate == Decimal("83.45678912")
     assert fetched_po.items[0].unit_price == Decimal("50000.1234")
     assert isinstance(fetched_po.items[0].unit_price, Decimal)
 
 
-async def test_vendor_scoped_invoice_uniqueness_and_document_hash_uniqueness(
+async def test_normalized_uniqueness_and_sha256_format_constraints(
     db_session: AsyncSession,
 ) -> None:
     vendor_a = await _create_vendor(db_session, "Vendor A")
@@ -336,13 +368,13 @@ async def test_vendor_scoped_invoice_uniqueness_and_document_hash_uniqueness(
     )
     await db_session.flush()
 
-    # Same vendor cannot issue duplicate INV-001.
+    # Same vendor issuing case/whitespace variant must fail functional unique index.
     with pytest.raises(IntegrityError):
         async with db_session.begin_nested():
             db_session.add(
                 Invoice(
                     vendor_id=vendor_a.id,
-                    invoice_number="INV-001",
+                    invoice_number="  inv-001 ",
                     invoice_date=date(2027, 1, 2),
                     subtotal=Decimal("100"),
                     tax_amount=Decimal("0"),
@@ -354,7 +386,39 @@ async def test_vendor_scoped_invoice_uniqueness_and_document_hash_uniqueness(
             )
             await db_session.flush()
 
-    # Raw document SHA-256 hash must be unique.
+    # Same normalized uniqueness check on PO numbers.
+    db_session.add(
+        PurchaseOrder(
+            vendor_id=vendor_a.id,
+            po_number="PO  900",
+            order_date=date(2027, 1, 1),
+            subtotal=Decimal("100"),
+            tax_amount=Decimal("0"),
+            total_amount=Decimal("100"),
+            base_subtotal=Decimal("100"),
+            base_tax_amount=Decimal("0"),
+            base_total_amount=Decimal("100"),
+        )
+    )
+    await db_session.flush()
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                PurchaseOrder(
+                    vendor_id=vendor_a.id,
+                    po_number="po 900",
+                    order_date=date(2027, 1, 2),
+                    subtotal=Decimal("100"),
+                    tax_amount=Decimal("0"),
+                    total_amount=Decimal("100"),
+                    base_subtotal=Decimal("100"),
+                    base_tax_amount=Decimal("0"),
+                    base_total_amount=Decimal("100"),
+                )
+            )
+            await db_session.flush()
+
+    # Document SHA-256 must be unique and strictly 64-char lowercase hex.
     shared_hash = "f" * 64
     await _create_document(
         db_session,
@@ -379,6 +443,137 @@ async def test_vendor_scoped_invoice_uniqueness_and_document_hash_uniqueness(
             )
             await db_session.flush()
 
+    # Uppercase hex must fail ck_documents_file_hash_sha256_hex.
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                Document(
+                    vendor_id=vendor_b.id,
+                    document_type=DocumentType.INVOICE,
+                    document_number="INV-UPPER",
+                    original_filename="upper.csv",
+                    storage_path=f"uploads/{uuid.uuid4()}.csv",
+                    file_hash="A" * 64,
+                    mime_type="text/csv",
+                    file_size=64,
+                )
+            )
+            await db_session.flush()
+
+
+async def test_fx_unity_damaged_qty_reversed_match_and_approval_uniqueness(
+    db_session: AsyncSession,
+) -> None:
+    vendor = await _create_vendor(db_session, "Constraints Vendor")
+
+    # Same currency with fx_rate != 1 must fail.
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                PurchaseOrder(
+                    vendor_id=vendor.id,
+                    po_number="PO-BAD-FX",
+                    order_date=date(2027, 1, 1),
+                    currency="INR",
+                    base_currency="INR",
+                    fx_rate=Decimal("83.50000000"),
+                    subtotal=Decimal("100"),
+                    tax_amount=Decimal("0"),
+                    total_amount=Decimal("100"),
+                    base_subtotal=Decimal("8350"),
+                    base_tax_amount=Decimal("0"),
+                    base_total_amount=Decimal("8350"),
+                )
+            )
+            await db_session.flush()
+
+    # damaged_quantity > received_quantity must fail.
+    dr = DeliveryReceipt(
+        vendor_id=vendor.id,
+        delivery_number="DR-DMG",
+        delivery_date=date(2027, 1, 1),
+    )
+    db_session.add(dr)
+    await db_session.flush()
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                DeliveryItem(
+                    delivery_receipt_id=dr.id,
+                    line_number=1,
+                    description="Damaged excess",
+                    received_quantity=Decimal("10"),
+                    damaged_quantity=Decimal("11"),
+                )
+            )
+            await db_session.flush()
+
+    # Reversed match pair (B, A) when (A, B) exists must fail uq_matches_canonical_pair.
+    doc_a = await _create_document(
+        db_session,
+        vendor_id=vendor.id,
+        doc_type=DocumentType.PURCHASE_ORDER,
+        file_hash="a" * 64,
+        doc_number="PO-M",
+    )
+    doc_b = await _create_document(
+        db_session,
+        vendor_id=vendor.id,
+        doc_type=DocumentType.INVOICE,
+        file_hash="b" * 64,
+        doc_number="INV-M",
+    )
+    db_session.add(
+        Match(
+            source_document_id=doc_a.id,
+            candidate_document_id=doc_b.id,
+            match_method=MatchMethod.EXACT,
+            confidence_score=Decimal("0.9500"),
+        )
+    )
+    await db_session.flush()
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                Match(
+                    source_document_id=doc_b.id,
+                    candidate_document_id=doc_a.id,
+                    match_method=MatchMethod.FUZZY,
+                    confidence_score=Decimal("0.8000"),
+                )
+            )
+            await db_session.flush()
+
+    # Invoice can have rejected + approved reconciliation, but NOT two APPROVED reconciliations.
+    inv = Invoice(
+        vendor_id=vendor.id,
+        invoice_number="INV-APP",
+        invoice_date=date(2027, 1, 1),
+        subtotal=Decimal("100"),
+        tax_amount=Decimal("0"),
+        total_amount=Decimal("100"),
+        base_subtotal=Decimal("100"),
+        base_tax_amount=Decimal("0"),
+        base_total_amount=Decimal("100"),
+    )
+    db_session.add(inv)
+    await db_session.flush()
+
+    db_session.add_all(
+        [
+            Reconciliation(invoice_id=inv.id, status=ReconciliationStatus.REJECTED),
+            Reconciliation(invoice_id=inv.id, status=ReconciliationStatus.APPROVED, is_financially_valid=True),
+        ]
+    )
+    await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                Reconciliation(invoice_id=inv.id, status=ReconciliationStatus.APPROVED, is_financially_valid=True)
+            )
+            await db_session.flush()
+
 
 async def test_foreign_key_restrict_and_check_constraints(db_session: AsyncSession) -> None:
     vendor = await _create_vendor(db_session, "Protected Vendor")
@@ -396,13 +591,11 @@ async def test_foreign_key_restrict_and_check_constraints(db_session: AsyncSessi
     db_session.add(po)
     await db_session.flush()
 
-    # RESTRICT prevents deleting a vendor referenced by a PO.
     with pytest.raises(IntegrityError):
         async with db_session.begin_nested():
             await db_session.execute(delete(Vendor).where(Vendor.id == vendor.id))
             await db_session.flush()
 
-    # Check constraints block negative financial amounts and invalid confidence scores.
     with pytest.raises(IntegrityError):
         async with db_session.begin_nested():
             db_session.add(
@@ -440,7 +633,7 @@ async def test_foreign_key_restrict_and_check_constraints(db_session: AsyncSessi
             await db_session.flush()
 
 
-async def test_audit_log_is_append_only_at_database_level(db_session: AsyncSession) -> None:
+async def test_audit_log_blocks_update_delete_and_truncate(db_session: AsyncSession) -> None:
     entry = AuditLog(
         actor_id="user:finance-1",
         entity_type="reconciliation",
@@ -454,17 +647,21 @@ async def test_audit_log_is_append_only_at_database_level(db_session: AsyncSessi
     db_session.add(entry)
     await db_session.flush()
 
-    # UPDATE must be blocked by trg_audit_logs_append_only.
     with pytest.raises(DBAPIError, match="append-only"):
         async with db_session.begin_nested():
             await db_session.execute(
                 update(AuditLog).where(AuditLog.id == entry.id).values(action="TAMPERED")
             )
 
-    # DELETE must be blocked by trg_audit_logs_append_only.
     with pytest.raises(DBAPIError, match="append-only"):
         async with db_session.begin_nested():
             await db_session.execute(delete(AuditLog).where(AuditLog.id == entry.id))
 
-    row = (await db_session.execute(text("SELECT count(*) FROM audit_logs WHERE id = :id"), {"id": entry.id})).scalar_one()
+    with pytest.raises(DBAPIError, match="append-only"):
+        async with db_session.begin_nested():
+            await db_session.execute(text("TRUNCATE TABLE audit_logs"))
+
+    row = (
+        await db_session.execute(text("SELECT count(*) FROM audit_logs WHERE id = :id"), {"id": entry.id})
+    ).scalar_one()
     assert row == 1

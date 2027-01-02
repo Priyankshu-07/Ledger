@@ -10,10 +10,12 @@ from sqlalchemy import (
     Date,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -25,7 +27,7 @@ from app.models.mixins import QUANTITY_PRECISION, TimestampMixin, UUIDPrimaryKey
 if TYPE_CHECKING:
     from app.models.document import Document
     from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
-    from app.models.reconciliation import Reconciliation
+    from app.models.reconciliation import Reconciliation, ReconciliationDelivery
     from app.models.vendor import Vendor
 
 
@@ -36,6 +38,12 @@ class DeliveryReceipt(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "vendor_id",
             "delivery_number",
             name="uq_delivery_receipts_vendor_delivery_number",
+        ),
+        Index(
+            "uq_delivery_receipts_vendor_delivery_number_norm",
+            "vendor_id",
+            text("upper(regexp_replace(btrim(delivery_number), '\\s+', ' ', 'g'))"),
+            unique=True,
         ),
         CheckConstraint(
             "char_length(trim(delivery_number)) > 0",
@@ -80,6 +88,9 @@ class DeliveryReceipt(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         order_by="DeliveryItem.line_number",
     )
     reconciliations: Mapped[list[Reconciliation]] = relationship(back_populates="delivery_receipt")
+    reconciliation_links: Mapped[list[ReconciliationDelivery]] = relationship(
+        back_populates="delivery_receipt"
+    )
 
 
 class DeliveryItem(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -93,6 +104,7 @@ class DeliveryItem(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint("line_number >= 1", name="line_number_positive"),
         CheckConstraint("received_quantity >= 0", name="received_quantity_non_negative"),
         CheckConstraint("damaged_quantity >= 0", name="damaged_quantity_non_negative"),
+        CheckConstraint("damaged_quantity <= received_quantity", name="damaged_le_received"),
     )
 
     delivery_receipt_id: Mapped[uuid.UUID] = mapped_column(

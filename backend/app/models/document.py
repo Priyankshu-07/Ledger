@@ -25,6 +25,7 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         UniqueConstraint("file_hash", name="uq_documents_file_hash"),
         UniqueConstraint("storage_path", name="uq_documents_storage_path"),
         CheckConstraint("char_length(file_hash) = 64", name="file_hash_sha256_len"),
+        CheckConstraint("file_hash ~ '^[0-9a-f]{64}$'", name="file_hash_sha256_hex"),
         CheckConstraint("file_size > 0", name="file_size_positive"),
     )
 

@@ -5,7 +5,20 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -26,6 +39,13 @@ class Reconciliation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "reconciliations"
     __table_args__ = (
         CheckConstraint("discrepancy_count >= 0", name="discrepancy_count_non_negative"),
+        # An invoice can have multiple historical/rejected attempts, but at most one APPROVED record.
+        Index(
+            "uq_reconciliations_approved_invoice",
+            "invoice_id",
+            unique=True,
+            postgresql_where=text("status = 'APPROVED'"),
+        ),
     )
 
     purchase_order_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -40,6 +60,7 @@ class Reconciliation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    # Kept nullable for single-delivery convenience; multi-delivery matches use reconciliation_deliveries.
     delivery_receipt_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("delivery_receipts.id", ondelete="RESTRICT"),
@@ -80,4 +101,45 @@ class Reconciliation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     delivery_receipt: Mapped[DeliveryReceipt | None] = relationship(
         back_populates="reconciliations"
     )
+    delivery_links: Mapped[list[ReconciliationDelivery]] = relationship(
+        back_populates="reconciliation"
+    )
+    delivery_receipts: Mapped[list[DeliveryReceipt]] = relationship(
+        secondary="reconciliation_deliveries",
+        viewonly=True,
+    )
     match: Mapped[Match | None] = relationship(back_populates="reconciliations")
+
+
+class ReconciliationDelivery(UUIDPrimaryKeyMixin, Base):
+    """Associates a reconciliation with one or more partial delivery receipts."""
+
+    __tablename__ = "reconciliation_deliveries"
+    __table_args__ = (
+        UniqueConstraint(
+            "reconciliation_id",
+            "delivery_receipt_id",
+            name="uq_reconciliation_deliveries_pair",
+        ),
+    )
+
+    reconciliation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("reconciliations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    delivery_receipt_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("delivery_receipts.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    reconciliation: Mapped[Reconciliation] = relationship(back_populates="delivery_links")
+    delivery_receipt: Mapped[DeliveryReceipt] = relationship(back_populates="reconciliation_links")
