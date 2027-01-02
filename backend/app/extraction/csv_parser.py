@@ -312,7 +312,17 @@ def _parse_po_csv(raw_bytes: bytes) -> ExtractedPurchaseOrder:
     errors: list[RowValidationError] = []
     _check_consistent_header(
         rows,
-        ("po_number", "order_date", "currency", "base_currency", "fx_rate"),
+        (
+            "po_number",
+            "order_date",
+            "expected_delivery_date",
+            "currency",
+            "base_currency",
+            "fx_rate",
+            "subtotal",
+            "header_tax_amount",
+            "total_amount",
+        ),
         errors,
     )
 
@@ -374,6 +384,12 @@ def _parse_po_csv(raw_bytes: bytes) -> ExtractedPurchaseOrder:
         opt_sub = _parse_decimal(row, "line_subtotal", row_num, errors, required=False)
         opt_tax = _parse_decimal(row, "tax_amount", row_num, errors, required=False)
         opt_total = _parse_decimal(row, "line_total", row_num, errors, required=False)
+        po_line_num_raw = _parse_optional_str(row, "po_line_number")
+        po_line_num = (
+            _parse_int(row, "po_line_number", row_num, errors, min_value=1)
+            if po_line_num_raw is not None
+            else None
+        )
 
         if line_num is None or qty is None or unit_price is None or tax_rate is None or not desc:
             continue
@@ -495,7 +511,19 @@ def _parse_invoice_csv(raw_bytes: bytes) -> ExtractedInvoice:
     errors: list[RowValidationError] = []
     _check_consistent_header(
         rows,
-        ("invoice_number", "invoice_date", "po_number_ref", "currency", "base_currency", "fx_rate"),
+        (
+            "invoice_number",
+            "invoice_date",
+            "due_date",
+            "po_number_ref",
+            "currency",
+            "base_currency",
+            "fx_rate",
+            "subtotal",
+            "header_tax_amount",
+            "total_amount",
+            "is_final_invoice",
+        ),
         errors,
     )
 
@@ -558,6 +586,12 @@ def _parse_invoice_csv(raw_bytes: bytes) -> ExtractedInvoice:
         opt_sub = _parse_decimal(row, "line_subtotal", row_num, errors, required=False)
         opt_tax = _parse_decimal(row, "tax_amount", row_num, errors, required=False)
         opt_total = _parse_decimal(row, "line_total", row_num, errors, required=False)
+        po_line_num_raw = _parse_optional_str(row, "po_line_number")
+        po_line_num = (
+            _parse_int(row, "po_line_number", row_num, errors, min_value=1)
+            if po_line_num_raw is not None
+            else None
+        )
 
         if line_num is None or qty is None or unit_price is None or tax_rate is None or not desc:
             continue
@@ -606,6 +640,7 @@ def _parse_invoice_csv(raw_bytes: bytes) -> ExtractedInvoice:
                 line_subtotal=computed.line_subtotal,
                 tax_amount=computed.tax_amount,
                 line_total=computed.line_total,
+                po_line_number=po_line_num,
             )
         )
 

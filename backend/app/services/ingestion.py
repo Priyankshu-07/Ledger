@@ -32,8 +32,19 @@ from app.schemas.extraction import (
     ExtractedPurchaseOrder,
     RowValidationError,
 )
-from app.services.reconciliation import reconcile_delivery_against_po, reconcile_invoice
-from app.storage.base import EmptyFileError, FileTooLargeError, StorageBackend, StorageError
+from app.services.reconciliation import (
+    link_unlinked_documents_for_po,
+    reconcile_delivery_against_po,
+    reconcile_invoice,
+)
+from app.storage.base import (
+    EmptyFileError,
+    FileTooLargeError,
+    StagedFile,
+    StorageBackend,
+    StorageError,
+    StoredFile,
+)
 
 logger = logging.getLogger("app.ingestion")
 
@@ -72,7 +83,6 @@ def sanitize_original_filename(raw_filename: str | None) -> tuple[str, str]:
             status_code=400,
             error_code="INVALID_FILENAME",
         )
-    # Normalize both Windows and POSIX separators before taking basename.
     cleaned = Path(raw_filename.replace("\\", "/")).name.strip()
     if not cleaned or cleaned in {".", ".."} or "/" in cleaned or "\\" in cleaned:
         raise IngestionError(
@@ -85,31 +95,46 @@ def sanitize_original_filename(raw_filename: str | None) -> tuple[str, str]:
 
 
 def _classify_integrity_error(exc: IntegrityError) -> IngestionError:
-    err_text = str(getattr(exc, "orig", exc)).lower()
-    if "uq_documents_file_hash" in err_text or "file_hash" in err_text:
+    """Classify PostgreSQL IntegrityError using SQLSTATE and constraint_name first."""
+    orig = getattr(exc, "orig", exc)
+    sqlstate = getattr(orig, "sqlstate", None)
+    constraint = (getattr(orig, "constraint_name", None) or "").lower()
+    fallback_text = str(orig).lower()
+    target = constraint or fallback_text
+
+    if sqlstate == "23514":
         return IngestionError(
-            "An identical file has already been uploaded",
-            status_code=409,
-            error_code="DUPLICATE_FILE",
+            "Document data violates a financial or structural validation constraint",
+            status_code=422,
+            error_code="CHECK_CONSTRAINT_VIOLATION",
         )
-    if "uq_invoices_vendor_invoice_number" in err_text:
-        return IngestionError(
-            "An invoice with this invoice number already exists for this vendor",
-            status_code=409,
-            error_code="DUPLICATE_INVOICE",
-        )
-    if "uq_purchase_orders_vendor_po_number" in err_text:
-        return IngestionError(
-            "A purchase order with this PO number already exists for this vendor",
-            status_code=409,
-            error_code="DUPLICATE_PURCHASE_ORDER",
-        )
-    if "uq_delivery_receipts_vendor_delivery_number" in err_text:
-        return IngestionError(
-            "A delivery receipt with this delivery number already exists for this vendor",
-            status_code=409,
-            error_code="DUPLICATE_DELIVERY_RECEIPT",
-        )
+
+    if sqlstate == "23505" or "unique" in fallback_text or "duplicate key" in fallback_text:
+        if "uq_documents_file_hash" in target or "file_hash" in target:
+            return IngestionError(
+                "An identical file has already been uploaded",
+                status_code=409,
+                error_code="DUPLICATE_FILE",
+            )
+        if "uq_invoices_vendor_invoice_number" in target:
+            return IngestionError(
+                "An invoice with this invoice number already exists for this vendor",
+                status_code=409,
+                error_code="DUPLICATE_INVOICE",
+            )
+        if "uq_purchase_orders_vendor_po_number" in target:
+            return IngestionError(
+                "A purchase order with this PO number already exists for this vendor",
+                status_code=409,
+                error_code="DUPLICATE_PURCHASE_ORDER",
+            )
+        if "uq_delivery_receipts_vendor_delivery_number" in target:
+            return IngestionError(
+                "A delivery receipt with this delivery number already exists for this vendor",
+                status_code=409,
+                error_code="DUPLICATE_DELIVERY_RECEIPT",
+            )
+
     return IngestionError(
         "Database integrity constraint prevented saving this document",
         status_code=409,
@@ -133,7 +158,7 @@ async def ingest_uploaded_document(
     settings: Settings,
     as_of_date: date | None = None,
 ) -> IngestionResult:
-    """Validate, store, parse, persist, and deterministically reconcile an uploaded CSV."""
+    """Validate, stage, parse, commit to storage, persist to DB, and reconcile an uploaded CSV."""
     safe_name, extension = sanitize_original_filename(original_filename)
 
     allowed_exts = {e.lower() for e in settings.ALLOWED_UPLOAD_EXTENSIONS}
@@ -153,8 +178,31 @@ async def ingest_uploaded_document(
             error_code="UNSUPPORTED_MIME_TYPE",
         )
 
+    # Validate vendor existence before touching disk storage.
     try:
-        stored = await storage.save_stream(
+        vendor = (
+            await session.execute(select(Vendor).where(Vendor.id == vendor_id))
+        ).scalar_one_or_none()
+    except SQLAlchemyError as exc:
+        logger.error("Database error during vendor lookup (%s)", type(exc).__name__)
+        raise IngestionError(
+            "Unable to verify vendor",
+            status_code=500,
+            error_code="DATABASE_FAILURE",
+        ) from exc
+
+    if vendor is None:
+        raise IngestionError(
+            "Specified vendor does not exist",
+            status_code=404,
+            error_code="VENDOR_NOT_FOUND",
+        )
+
+    # Stage upload into temp directory first; validate CSV before promoting to final storage.
+    staged: StagedFile | None = None
+    stored: StoredFile | None = None
+    try:
+        staged = await storage.stage_stream(
             chunks,
             extension=extension,
             max_bytes=settings.MAX_UPLOAD_SIZE_BYTES,
@@ -164,26 +212,15 @@ async def ingest_uploaded_document(
     except FileTooLargeError as exc:
         raise IngestionError(str(exc), status_code=413, error_code="FILE_TOO_LARGE") from exc
     except StorageError as exc:
-        logger.error("Storage failure during upload: %s", type(exc).__name__)
+        logger.error("Storage failure during upload staging (%s)", type(exc).__name__)
         raise IngestionError(
             "Unable to store uploaded file",
             status_code=500,
             error_code="STORAGE_FAILURE",
         ) from exc
 
-    # Any failure after committing to storage must remove the file so no orphans remain.
     try:
-        vendor = (
-            await session.execute(select(Vendor).where(Vendor.id == vendor_id))
-        ).scalar_one_or_none()
-        if vendor is None:
-            raise IngestionError(
-                "Specified vendor does not exist",
-                status_code=404,
-                error_code="VENDOR_NOT_FOUND",
-            )
-
-        raw_bytes = storage.read_bytes(stored.storage_key)
+        raw_bytes = await storage.read_staged_bytes(staged)
         try:
             extracted = extract_document(
                 raw_bytes,
@@ -203,6 +240,10 @@ async def ingest_uploaded_document(
                 error_code="CSV_VALIDATION_ERROR",
                 details=_format_row_errors(exc.errors),
             ) from exc
+
+        # File is validated; atomically promote from temp to final upload storage.
+        stored = await storage.commit_staged(staged)
+        staged = None
 
         now = datetime.now(UTC)
         doc_number = (
@@ -236,7 +277,6 @@ async def ingest_uploaded_document(
         session.add(job)
         await session.flush()
 
-        # Synchronous M2 processing transitions through the M1 state machines cleanly.
         document.processing_status = transition_status(
             document.processing_status,
             DocumentProcessingStatus.PROCESSING,
@@ -286,6 +326,8 @@ async def ingest_uploaded_document(
             )
             session.add(po)
             await session.flush()
+            # Link any previously uploaded delivery receipts or unmatched invoices referencing this PO.
+            await link_unlinked_documents_for_po(session, po)
             business_entity_id = po.id
 
         elif isinstance(extracted, ExtractedDeliveryReceipt):
@@ -314,6 +356,21 @@ async def ingest_uploaded_document(
             business_entity_id = delivery.id
 
         elif isinstance(extracted, ExtractedInvoice):
+            inv_items = [
+                InvoiceItem(
+                    line_number=item.line_number,
+                    sku=item.sku,
+                    description=item.description,
+                    unit=item.unit,
+                    invoiced_quantity=item.invoiced_quantity,
+                    unit_price=item.unit_price,
+                    tax_rate=item.tax_rate,
+                    line_subtotal=item.line_subtotal,
+                    tax_amount=item.tax_amount,
+                    line_total=item.line_total,
+                )
+                for item in extracted.items
+            ]
             invoice = Invoice(
                 vendor_id=vendor.id,
                 document_id=document.id,
@@ -321,6 +378,7 @@ async def ingest_uploaded_document(
                 po_number_ref=extracted.po_number_ref,
                 invoice_date=extracted.invoice_date,
                 due_date=extracted.due_date,
+                is_final_invoice=extracted.is_final_invoice,
                 currency=extracted.currency,
                 base_currency=extracted.base_currency,
                 fx_rate=extracted.fx_rate,
@@ -332,29 +390,22 @@ async def ingest_uploaded_document(
                 base_subtotal=extracted.base_subtotal,
                 base_tax_amount=extracted.base_tax_amount,
                 base_total_amount=extracted.base_total_amount,
-                items=[
-                    InvoiceItem(
-                        line_number=item.line_number,
-                        sku=item.sku,
-                        description=item.description,
-                        unit=item.unit,
-                        invoiced_quantity=item.invoiced_quantity,
-                        unit_price=item.unit_price,
-                        tax_rate=item.tax_rate,
-                        line_subtotal=item.line_subtotal,
-                        tax_amount=item.tax_amount,
-                        line_total=item.line_total,
-                    )
-                    for item in extracted.items
-                ],
+                items=inv_items,
             )
             session.add(invoice)
             await session.flush()
+
+            explicit_po_line_nums = {
+                db_item.id: ext_item.po_line_number
+                for db_item, ext_item in zip(inv_items, extracted.items, strict=True)
+                if ext_item.po_line_number is not None
+            }
             rec = await reconcile_invoice(
                 session,
                 invoice,
                 is_final_invoice=extracted.is_final_invoice,
                 as_of_date=as_of_date,
+                explicit_po_line_numbers=explicit_po_line_nums or None,
             )
             business_entity_id = invoice.id
             reconciliation_id = rec.id
@@ -385,15 +436,24 @@ async def ingest_uploaded_document(
         )
     except IngestionError:
         await session.rollback()
-        storage.delete(stored.storage_key)
+        if staged is not None:
+            storage.cleanup_staged(staged)
+        if stored is not None:
+            storage.delete(stored.storage_key)
         raise
     except IntegrityError as exc:
         await session.rollback()
-        storage.delete(stored.storage_key)
+        if staged is not None:
+            storage.cleanup_staged(staged)
+        if stored is not None:
+            storage.delete(stored.storage_key)
         raise _classify_integrity_error(exc) from exc
     except (SQLAlchemyError, StorageError) as exc:
         await session.rollback()
-        storage.delete(stored.storage_key)
+        if staged is not None:
+            storage.cleanup_staged(staged)
+        if stored is not None:
+            storage.delete(stored.storage_key)
         logger.error("Database/storage error during ingestion (%s)", type(exc).__name__)
         raise IngestionError(
             "Unable to persist uploaded document",
@@ -402,7 +462,10 @@ async def ingest_uploaded_document(
         ) from exc
     except Exception as exc:
         await session.rollback()
-        storage.delete(stored.storage_key)
+        if staged is not None:
+            storage.cleanup_staged(staged)
+        if stored is not None:
+            storage.delete(stored.storage_key)
         logger.error("Unexpected error during ingestion (%s)", type(exc).__name__)
         raise IngestionError(
             "Unexpected error while processing uploaded document",

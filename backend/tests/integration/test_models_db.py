@@ -561,16 +561,39 @@ async def test_fx_unity_damaged_qty_reversed_match_and_approval_uniqueness(
 
     db_session.add_all(
         [
-            Reconciliation(invoice_id=inv.id, status=ReconciliationStatus.REJECTED),
-            Reconciliation(invoice_id=inv.id, status=ReconciliationStatus.APPROVED, is_financially_valid=True),
+            Reconciliation(invoice_id=inv.id, status=ReconciliationStatus.REJECTED, is_current=False),
+            Reconciliation(
+                invoice_id=inv.id,
+                status=ReconciliationStatus.APPROVED,
+                is_financially_valid=True,
+                is_current=True,
+            ),
         ]
     )
     await db_session.flush()
 
+    # Second APPROVED reconciliation (even with is_current=False) must fail uq_reconciliations_approved_invoice.
     with pytest.raises(IntegrityError):
         async with db_session.begin_nested():
             db_session.add(
-                Reconciliation(invoice_id=inv.id, status=ReconciliationStatus.APPROVED, is_financially_valid=True)
+                Reconciliation(
+                    invoice_id=inv.id,
+                    status=ReconciliationStatus.APPROVED,
+                    is_financially_valid=True,
+                    is_current=False,
+                )
+            )
+            await db_session.flush()
+
+    # Second current reconciliation (even non-APPROVED) must fail uq_reconciliations_current_invoice.
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                Reconciliation(
+                    invoice_id=inv.id,
+                    status=ReconciliationStatus.PENDING_REVIEW,
+                    is_current=True,
+                )
             )
             await db_session.flush()
 

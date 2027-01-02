@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     Enum,
@@ -94,6 +95,12 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, FXSnapshotMixin, Base):
     po_number_ref: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     invoice_date: Mapped[date] = mapped_column(Date, nullable=False)
     due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    is_final_invoice: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
     status: Mapped[InvoiceStatus] = mapped_column(
         Enum(InvoiceStatus, name="invoice_status_enum"),
         nullable=False,

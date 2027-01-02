@@ -33,6 +33,8 @@ class ReconciliationDetailResponse(BaseModel):
     status: ReconciliationStatus
     outcome: str
     is_financially_valid: bool
+    is_current: bool
+    superseded_by_id: uuid.UUID | None = None
     discrepancy_count: int
     total_variance_amount: Decimal
     discrepancies: list[DiscrepancyItemResponse]

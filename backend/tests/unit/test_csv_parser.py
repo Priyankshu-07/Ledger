@@ -148,3 +148,33 @@ async def test_local_storage_save_hash_limits_and_traversal_guards(tmp_path: Pat
 
     storage.delete(stored.storage_key)
     assert storage.exists(stored.storage_key) is False
+
+    # Staged file cleanup never touches final upload directory
+    staged = await storage.stage_stream(_chunks(payload), extension=".csv", max_bytes=1024)
+    assert await storage.read_staged_bytes(staged) == payload
+    storage.cleanup_staged(staged)
+    assert list((tmp_path / "uploads").rglob("*.csv")) == []
+
+
+def test_parse_csv_rejects_conflicting_multirow_header_totals_and_dates() -> None:
+    bad_inv = (
+        "invoice_number,invoice_date,due_date,line_number,description,invoiced_quantity,unit_price,total_amount,is_final_invoice\n"
+        "INV-1,2027-01-01,2027-01-30,1,Item A,1,100,200,true\n"
+        "INV-1,2027-01-01,2027-02-15,2,Item B,1,100,999,false\n"
+    ).encode("utf-8")
+
+    with pytest.raises(CSVValidationError) as exc_info:
+        parse_csv_document(bad_inv, DocumentType.INVOICE)
+    bad_fields = {e.field for e in exc_info.value.errors}
+    assert {"due_date", "total_amount", "is_final_invoice"}.issubset(bad_fields)
+
+    bad_po = (
+        "po_number,order_date,expected_delivery_date,line_number,description,ordered_quantity,unit_price,subtotal\n"
+        "PO-1,2027-01-01,2027-01-10,1,Item A,1,100,200\n"
+        "PO-1,2027-01-01,2027-01-20,2,Item B,1,100,300\n"
+    ).encode("utf-8")
+
+    with pytest.raises(CSVValidationError) as po_exc:
+        parse_csv_document(bad_po, DocumentType.PURCHASE_ORDER)
+    po_fields = {e.field for e in po_exc.value.errors}
+    assert {"expected_delivery_date", "subtotal"}.issubset(po_fields)

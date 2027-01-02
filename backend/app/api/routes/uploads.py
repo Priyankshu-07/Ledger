@@ -4,7 +4,7 @@ import uuid
 from collections.abc import AsyncIterator
 from datetime import date
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, UploadFile, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +20,22 @@ from app.storage.base import StorageBackend
 router = APIRouter(tags=["uploads", "documents"])
 
 _CHUNK_SIZE = 64 * 1024
+
+
+def _error_response(
+    status_code: int,
+    error_code: str,
+    message: str,
+    details: list[dict[str, object]] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "error": error_code,
+            "message": message,
+            "details": details or [],
+        },
+    )
 
 
 async def _iter_upload_chunks(upload: UploadFile) -> AsyncIterator[bytes]:
@@ -57,14 +73,7 @@ async def upload_document(
             as_of_date=as_of_date,
         )
     except IngestionError as exc:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={
-                "error": exc.error_code,
-                "message": exc.message,
-                "details": exc.details,
-            },
-        )
+        return _error_response(exc.status_code, exc.error_code, exc.message, exc.details)
     finally:
         await file.close()
 
@@ -89,12 +98,12 @@ async def upload_document(
 async def get_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-) -> DocumentDetailResponse:
+) -> DocumentDetailResponse | JSONResponse:
     doc = (
         await db.execute(select(Document).where(Document.id == document_id))
     ).scalar_one_or_none()
     if doc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        return _error_response(status.HTTP_404_NOT_FOUND, "DOCUMENT_NOT_FOUND", "Document not found")
     return DocumentDetailResponse.model_validate(doc)
 
 
@@ -102,18 +111,18 @@ async def get_document(
 async def get_document_status(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-) -> DocumentStatusResponse:
+) -> DocumentStatusResponse | JSONResponse:
     doc = (
         await db.execute(select(Document).where(Document.id == document_id))
     ).scalar_one_or_none()
     if doc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        return _error_response(status.HTTP_404_NOT_FOUND, "DOCUMENT_NOT_FOUND", "Document not found")
 
     latest_job = (
         await db.execute(
             select(Job)
             .where(Job.document_id == document_id)
-            .order_by(desc(Job.created_at))
+            .order_by(desc(Job.created_at), desc(Job.id))
             .limit(1)
         )
     ).scalar_one_or_none()

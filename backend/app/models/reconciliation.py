@@ -46,6 +46,13 @@ class Reconciliation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             unique=True,
             postgresql_where=text("status = 'APPROVED'"),
         ),
+        # At most one active (current) reconciliation per invoice; prior runs remain in history.
+        Index(
+            "uq_reconciliations_current_invoice",
+            "invoice_id",
+            unique=True,
+            postgresql_where=text("is_current = true"),
+        ),
     )
 
     purchase_order_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -80,6 +87,19 @@ class Reconciliation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
     is_financially_valid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_current: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+        index=True,
+    )
+    superseded_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("reconciliations.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
     discrepancy_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_variance_amount: Mapped[Decimal] = mapped_column(
         MONEY_PRECISION,

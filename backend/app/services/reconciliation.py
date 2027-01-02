@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -17,6 +18,7 @@ from app.ledger.balances import (
     InvoiceQuantityEntry,
     calculate_po_item_balance,
 )
+from app.ledger.duplicates import normalize_doc_number
 from app.ledger.money import round_storage
 from app.ledger.rules import (
     DeliveryStatusSpec,
@@ -28,7 +30,7 @@ from app.ledger.rules import (
     POLineSpec,
     reconcile_invoice_against_po,
 )
-from app.ledger.state_machine import can_transition, transition_status
+from app.ledger.state_machine import transition_status
 from app.matching.deterministic import (
     find_matching_purchase_order,
     match_lines_to_po_items,
@@ -49,6 +51,22 @@ from app.models.enums import (
     PurchaseOrderStatus,
     ReconciliationStatus,
 )
+
+TERMINAL_INVOICE_STATUSES = frozenset({
+    InvoiceStatus.APPROVED,
+    InvoiceStatus.REJECTED,
+    InvoiceStatus.CANCELLED,
+})
+
+# Only invoices that passed deterministic checks (or were approved) advance PO invoicing progress.
+VALID_FOR_PO_INVOICING_STATUSES = frozenset({
+    InvoiceStatus.MATCHED,
+    InvoiceStatus.APPROVED,
+})
+
+
+class ReconciliationConflictError(ValueError):
+    """Raised when reconciliation cannot run due to a finalized or conflicting entity state."""
 
 
 def _format_discrepancy_explanation(discrepancy: Discrepancy, currency: str) -> str:
@@ -118,15 +136,17 @@ def _serialize_discrepancy(discrepancy: Discrepancy, currency: str) -> dict[str,
     }
 
 
-def _safe_transition(current: Any, target: Any) -> Any:
+def _apply_transition(current: Any, target: Any) -> Any:
+    """Explicitly allow legitimate no-ops while raising on illegal state transitions."""
     if current == target:
         return current
-    if can_transition(current, target):
-        return transition_status(current, target)
-    return current
+    return transition_status(current, target)
 
 
 async def _refresh_po_fulfilment_status(session: AsyncSession, po: PurchaseOrder) -> None:
+    if po.fulfilment_status in {POFulfilmentStatus.FULLY_DELIVERED, POFulfilmentStatus.SHORT_CLOSED}:
+        return
+
     deliveries_stmt = (
         select(DeliveryReceipt)
         .where(DeliveryReceipt.purchase_order_id == po.id)
@@ -172,24 +192,28 @@ async def _refresh_po_fulfilment_status(session: AsyncSession, po: PurchaseOrder
     else:
         return
 
-    if can_transition(po.fulfilment_status, target_fulfil):
-        po.fulfilment_status = transition_status(po.fulfilment_status, target_fulfil)
-    po.status = _safe_transition(po.status, target_po_status)
+    po.fulfilment_status = _apply_transition(po.fulfilment_status, target_fulfil)
+    if po.status not in {PurchaseOrderStatus.CLOSED, PurchaseOrderStatus.CANCELLED}:
+        po.status = _apply_transition(po.status, target_po_status)
 
 
 async def _refresh_po_invoicing_status(session: AsyncSession, po: PurchaseOrder) -> None:
+    if po.invoicing_status == POInvoicingStatus.FULLY_INVOICED:
+        return
+
     inv_stmt = (
         select(Invoice)
         .where(Invoice.purchase_order_id == po.id)
         .options(selectinload(Invoice.items))
     )
     invoices = list((await session.execute(inv_stmt)).scalars().all())
-    active_invoices = [i for i in invoices if i.status not in EXCLUDED_INVOICE_STATUSES]
-    if not active_invoices:
+    # Discrepancy-flagged or unverified invoices must not advance PO invoicing status.
+    verified_invoices = [i for i in invoices if i.status in VALID_FOR_PO_INVOICING_STATUSES]
+    if not verified_invoices:
         return
 
     invoices_by_po_item: dict[uuid.UUID, list[InvoiceQuantityEntry]] = defaultdict(list)
-    for inv in active_invoices:
+    for inv in verified_invoices:
         for inv_item in inv.items:
             if inv_item.purchase_order_item_id is not None:
                 invoices_by_po_item[inv_item.purchase_order_item_id].append(
@@ -222,21 +246,55 @@ async def _refresh_po_invoicing_status(session: AsyncSession, po: PurchaseOrder)
     else:
         return
 
-    if can_transition(po.invoicing_status, target_inv):
-        po.invoicing_status = transition_status(po.invoicing_status, target_inv)
-    po.status = _safe_transition(po.status, target_po_status)
+    po.invoicing_status = _apply_transition(po.invoicing_status, target_inv)
+    if po.status not in {PurchaseOrderStatus.CLOSED, PurchaseOrderStatus.CANCELLED}:
+        po.status = _apply_transition(po.status, target_po_status)
+
+
+async def _supersede_and_insert_reconciliation(
+    session: AsyncSession,
+    *,
+    invoice_id: uuid.UUID,
+    new_rec: Reconciliation,
+) -> Reconciliation:
+    """Atomically supersede any active current reconciliation while preserving history."""
+    prev_stmt = (
+        select(Reconciliation)
+        .where(Reconciliation.invoice_id == invoice_id, Reconciliation.is_current.is_(True))
+        .with_for_update()
+    )
+    previous_rows = list((await session.execute(prev_stmt)).scalars().all())
+    for prev in previous_rows:
+        prev.is_current = False
+    if previous_rows:
+        await session.flush()
+
+    new_rec.is_current = True
+    session.add(new_rec)
+    await session.flush()
+
+    for prev in previous_rows:
+        prev.superseded_by_id = new_rec.id
+    if previous_rows:
+        await session.flush()
+    return new_rec
 
 
 async def reconcile_delivery_against_po(
     session: AsyncSession,
     delivery: DeliveryReceipt,
+    *,
+    po: PurchaseOrder | None = None,
+    reevaluate_pending: bool = True,
 ) -> Match | None:
-    """Deterministically link a delivery receipt to its PO and update PO fulfilment status."""
-    po = await find_matching_purchase_order(
-        session,
-        vendor_id=delivery.vendor_id,
-        po_number_ref=delivery.po_number_ref,
-    )
+    """Link a delivery receipt to its PO, refresh fulfilment, and re-evaluate PENDING invoices."""
+    if po is None:
+        po = await find_matching_purchase_order(
+            session,
+            vendor_id=delivery.vendor_id,
+            po_number_ref=delivery.po_number_ref,
+            for_update=True,
+        )
     if po is None:
         return None
 
@@ -250,8 +308,9 @@ async def reconcile_delivery_against_po(
     await session.flush()
     await _refresh_po_fulfilment_status(session, po)
 
+    match_record: Match | None = None
     if delivery.document_id is not None and po.document_id is not None:
-        return await upsert_exact_document_match(
+        match_record = await upsert_exact_document_match(
             session,
             source_document_id=delivery.document_id,
             candidate_document_id=po.document_id,
@@ -261,34 +320,157 @@ async def reconcile_delivery_against_po(
                 "delivery_number": delivery.delivery_number,
             },
         )
-    return None
+
+    if reevaluate_pending:
+        pending_inv_stmt = (
+            select(Invoice)
+            .join(Reconciliation, Reconciliation.invoice_id == Invoice.id)
+            .where(
+                Invoice.purchase_order_id == po.id,
+                Invoice.status.notin_(list(TERMINAL_INVOICE_STATUSES)),
+                Reconciliation.is_current.is_(True),
+            )
+            .options(selectinload(Invoice.items))
+        )
+        candidate_invoices = list((await session.execute(pending_inv_stmt)).scalars().all())
+        for inv in candidate_invoices:
+            curr_rec = (
+                await session.execute(
+                    select(Reconciliation).where(
+                        Reconciliation.invoice_id == inv.id,
+                        Reconciliation.is_current.is_(True),
+                    )
+                )
+            ).scalar_one_or_none()
+            if curr_rec is not None and (curr_rec.comparison_details or {}).get("outcome") == "PENDING":
+                await reconcile_invoice(session, inv)
+
+    return match_record
+
+
+async def link_unlinked_documents_for_po(
+    session: AsyncSession,
+    po: PurchaseOrder,
+) -> None:
+    """Link previously uploaded deliveries and unmatched invoices when a PO arrives later."""
+    normalized_po = normalize_doc_number(po.po_number)
+
+    dr_norm = func.upper(
+        func.regexp_replace(func.btrim(DeliveryReceipt.po_number_ref), r"\s+", " ", "g")
+    )
+    unlinked_dr_stmt = (
+        select(DeliveryReceipt)
+        .where(
+            DeliveryReceipt.vendor_id == po.vendor_id,
+            DeliveryReceipt.purchase_order_id.is_(None),
+            DeliveryReceipt.po_number_ref.is_not(None),
+            DeliveryReceipt.status.notin_(list(EXCLUDED_DELIVERY_STATUSES)),
+            dr_norm == normalized_po,
+        )
+        .options(selectinload(DeliveryReceipt.items))
+        .order_by(DeliveryReceipt.delivery_date, DeliveryReceipt.created_at, DeliveryReceipt.id)
+    )
+    unlinked_deliveries = list((await session.execute(unlinked_dr_stmt)).scalars().all())
+    for dr in unlinked_deliveries:
+        await reconcile_delivery_against_po(session, dr, po=po, reevaluate_pending=False)
+
+    inv_norm = func.upper(
+        func.regexp_replace(func.btrim(Invoice.po_number_ref), r"\s+", " ", "g")
+    )
+    unlinked_inv_stmt = (
+        select(Invoice)
+        .where(
+            Invoice.vendor_id == po.vendor_id,
+            Invoice.purchase_order_id.is_(None),
+            Invoice.po_number_ref.is_not(None),
+            Invoice.status.notin_(list(TERMINAL_INVOICE_STATUSES)),
+            inv_norm == normalized_po,
+        )
+        .options(selectinload(Invoice.items))
+        .order_by(Invoice.invoice_date, Invoice.created_at, Invoice.id)
+    )
+    unlinked_invoices = list((await session.execute(unlinked_inv_stmt)).scalars().all())
+    for inv in unlinked_invoices:
+        await reconcile_invoice(session, inv)
 
 
 async def reconcile_invoice(
     session: AsyncSession,
     invoice: Invoice,
     *,
-    is_final_invoice: bool = False,
+    is_final_invoice: bool | None = None,
     as_of_date: date | None = None,
+    explicit_po_line_numbers: Mapping[uuid.UUID, int | None] | None = None,
 ) -> Reconciliation:
     """Run deterministic 2-way/3-way reconciliation for an invoice and persist results.
 
-    Never auto-approves or auto-rejects an invoice; human approval belongs to M3.
+    Follows LOCK_ACQUISITION_ORDER (purchase_orders -> invoices -> reconciliations)
+    and never auto-approves or auto-rejects an invoice.
     """
+    # Step 1 & 2: Acquire locks strictly in LOCK_ACQUISITION_ORDER (purchase_orders -> invoices).
+    # If po was initially None, lock the invoice inside a savepoint first; if a concurrent
+    # PO upload linked purchase_order_id before we got the lock, roll back the savepoint
+    # (releasing the invoice lock) and re-acquire PO -> Invoice in canonical order.
     po: PurchaseOrder | None = None
-    if invoice.purchase_order_id is not None:
-        po_stmt = (
-            select(PurchaseOrder)
-            .where(PurchaseOrder.id == invoice.purchase_order_id)
-            .options(selectinload(PurchaseOrder.items))
+    target_po_id = invoice.purchase_order_id
+    locked_inv: Invoice | None = None
+
+    for _attempt in range(2):
+        if target_po_id is not None:
+            po_stmt = (
+                select(PurchaseOrder)
+                .where(PurchaseOrder.id == target_po_id)
+                .options(selectinload(PurchaseOrder.items))
+                .with_for_update()
+            )
+            po = (await session.execute(po_stmt)).scalar_one_or_none()
+        elif invoice.po_number_ref:
+            po = await find_matching_purchase_order(
+                session,
+                vendor_id=invoice.vendor_id,
+                po_number_ref=invoice.po_number_ref,
+                for_update=True,
+            )
+
+        if po is None:
+            sp = await session.begin_nested()
+            candidate_inv = (
+                await session.execute(
+                    select(Invoice)
+                    .where(Invoice.id == invoice.id)
+                    .options(selectinload(Invoice.items))
+                    .with_for_update()
+                )
+            ).scalar_one()
+            if candidate_inv.purchase_order_id is not None:
+                # A concurrent transaction linked this invoice; release invoice lock and retry in PO -> Invoice order.
+                target_po_id = candidate_inv.purchase_order_id
+                await sp.rollback()
+                continue
+            await sp.commit()
+            locked_inv = candidate_inv
+            break
+
+        locked_inv = (
+            await session.execute(
+                select(Invoice)
+                .where(Invoice.id == invoice.id)
+                .options(selectinload(Invoice.items))
+                .with_for_update()
+            )
+        ).scalar_one()
+        break
+
+    assert locked_inv is not None
+
+    if locked_inv.status in TERMINAL_INVOICE_STATUSES:
+        raise ReconciliationConflictError(
+            f"Cannot reconcile invoice in terminal status {locked_inv.status.value}"
         )
-        po = (await session.execute(po_stmt)).scalar_one_or_none()
-    elif invoice.po_number_ref:
-        po = await find_matching_purchase_order(
-            session,
-            vendor_id=invoice.vendor_id,
-            po_number_ref=invoice.po_number_ref,
-        )
+
+    effective_is_final = (
+        is_final_invoice if is_final_invoice is not None else locked_inv.is_final_invoice
+    )
 
     if po is None:
         unmatched_disc = [
@@ -297,20 +479,20 @@ async def reconcile_invoice(
                 "severity": DiscrepancySeverity.ERROR.value,
                 "message": "No matching purchase order found for this vendor and PO reference",
                 "explanation": (
-                    f"Invoice {invoice.invoice_number} references PO {invoice.po_number_ref!r}, "
+                    f"Invoice {locked_inv.invoice_number} references PO {locked_inv.po_number_ref!r}, "
                     "but no matching purchase order exists for this vendor."
                 ),
                 "line_number": None,
                 "sku": None,
-                "expected": invoice.po_number_ref,
+                "expected": locked_inv.po_number_ref,
                 "actual": None,
                 "variance": None,
             }
         ]
-        invoice.status = _safe_transition(invoice.status, InvoiceStatus.DISCREPANCY_DETECTED)
+        locked_inv.status = _apply_transition(locked_inv.status, InvoiceStatus.DISCREPANCY_DETECTED)
         reconciliation = Reconciliation(
             purchase_order_id=None,
-            invoice_id=invoice.id,
+            invoice_id=locked_inv.id,
             delivery_receipt_id=None,
             match_id=None,
             status=ReconciliationStatus.DISCREPANCY_FOUND,
@@ -320,37 +502,41 @@ async def reconcile_invoice(
             discrepancy_summary=unmatched_disc,
             comparison_details={
                 "outcome": "UNMATCHED",
-                "po_number_ref": invoice.po_number_ref,
+                "po_number_ref": locked_inv.po_number_ref,
             },
         )
-        session.add(reconciliation)
-        await session.flush()
-        return reconciliation
+        return await _supersede_and_insert_reconciliation(
+            session, invoice_id=locked_inv.id, new_rec=reconciliation
+        )
 
-    invoice.purchase_order_id = po.id
-    line_map = match_lines_to_po_items(invoice.items, po.items)
-    for inv_item in invoice.items:
+    locked_inv.purchase_order_id = po.id
+    line_map = match_lines_to_po_items(
+        locked_inv.items,
+        po.items,
+        explicit_po_line_numbers=explicit_po_line_numbers,
+    )
+    for inv_item in locked_inv.items:
         matched_po_item = line_map.get(inv_item.id)
         if matched_po_item is not None:
             inv_item.purchase_order_item_id = matched_po_item.id
 
     match_record: Match | None = None
-    if invoice.document_id is not None and po.document_id is not None:
+    if locked_inv.document_id is not None and po.document_id is not None:
         match_record = await upsert_exact_document_match(
             session,
-            source_document_id=invoice.document_id,
+            source_document_id=locked_inv.document_id,
             candidate_document_id=po.document_id,
             match_details={
                 "rule": "EXACT_VENDOR_AND_PO_NUMBER",
                 "po_number": po.po_number,
-                "invoice_number": invoice.invoice_number,
+                "invoice_number": locked_inv.invoice_number,
             },
         )
 
     # Aggregate previously invoiced quantities from other active invoices on this PO.
     other_inv_stmt = (
         select(Invoice)
-        .where(Invoice.purchase_order_id == po.id, Invoice.id != invoice.id)
+        .where(Invoice.purchase_order_id == po.id, Invoice.id != locked_inv.id)
         .options(selectinload(Invoice.items))
     )
     other_invoices = [
@@ -437,8 +623,11 @@ async def reconcile_invoice(
             )
 
     inv_line_specs: list[InvoiceLineSpec] = []
-    for inv_item in invoice.items:
+    for inv_item in locked_inv.items:
         sku_label = inv_item.sku or f"LINE-{inv_item.line_number}"
+        explicit_po_num = (
+            explicit_po_line_numbers.get(inv_item.id) if explicit_po_line_numbers else None
+        )
         inv_line_specs.append(
             InvoiceLineSpec(
                 line_number=inv_item.line_number,
@@ -452,17 +641,18 @@ async def reconcile_invoice(
                 po_line_id=str(inv_item.purchase_order_item_id)
                 if inv_item.purchase_order_item_id is not None
                 else None,
+                po_line_number=explicit_po_num,
             )
         )
 
     invoice_spec = InvoiceSpec(
-        invoice_number=invoice.invoice_number,
-        currency=invoice.currency,
-        subtotal=invoice.subtotal,
-        tax_amount=invoice.tax_amount,
-        total_amount=invoice.total_amount,
+        invoice_number=locked_inv.invoice_number,
+        currency=locked_inv.currency,
+        subtotal=locked_inv.subtotal,
+        tax_amount=locked_inv.tax_amount,
+        total_amount=locked_inv.total_amount,
         lines=inv_line_specs,
-        is_final_invoice=is_final_invoice,
+        is_final_invoice=effective_is_final,
     )
 
     report = reconcile_invoice_against_po(
@@ -474,9 +664,6 @@ async def reconcile_invoice(
         as_of_date=as_of_date,
     )
 
-    await session.flush()
-    await _refresh_po_invoicing_status(session, po)
-
     error_codes = {
         d.code for d in report.discrepancies if d.severity == DiscrepancySeverity.ERROR
     }
@@ -485,13 +672,21 @@ async def reconcile_invoice(
     }
 
     if not report.is_valid:
-        if error_codes == {DiscrepancyCode.DELIVERY_PENDING}:
-            outcome = "PENDING"
-        else:
-            outcome = "CONFIRMED_DISCREPANCY"
+        outcome = (
+            "PENDING"
+            if error_codes == {DiscrepancyCode.DELIVERY_PENDING}
+            else "CONFIRMED_DISCREPANCY"
+        )
         rec_status = ReconciliationStatus.DISCREPANCY_FOUND
-        invoice.status = _safe_transition(invoice.status, InvoiceStatus.DISCREPANCY_DETECTED)
+        locked_inv.status = _apply_transition(locked_inv.status, InvoiceStatus.DISCREPANCY_DETECTED)
     else:
+        locked_inv.status = _apply_transition(locked_inv.status, InvoiceStatus.MATCHED)
+        rec_status = ReconciliationStatus.MATCHED
+
+    await session.flush()
+    await _refresh_po_invoicing_status(session, po)
+
+    if report.is_valid:
         if (
             DiscrepancyCode.PARTIAL_DELIVERY in warning_codes
             or po.fulfilment_status == POFulfilmentStatus.PARTIALLY_DELIVERED
@@ -500,11 +695,9 @@ async def reconcile_invoice(
             outcome = "PARTIALLY_MATCHED"
         else:
             outcome = "MATCHED"
-        rec_status = ReconciliationStatus.MATCHED
-        invoice.status = _safe_transition(invoice.status, InvoiceStatus.MATCHED)
 
     serialized_discrepancies = [
-        _serialize_discrepancy(d, invoice.currency) for d in report.discrepancies
+        _serialize_discrepancy(d, locked_inv.currency) for d in report.discrepancies
     ]
     serialized_deliveries = {
         key: {
@@ -523,7 +716,7 @@ async def reconcile_invoice(
 
     reconciliation = Reconciliation(
         purchase_order_id=po.id,
-        invoice_id=invoice.id,
+        invoice_id=locked_inv.id,
         delivery_receipt_id=active_deliveries[0].id if len(active_deliveries) == 1 else None,
         match_id=match_record.id if match_record is not None else None,
         status=rec_status,
@@ -533,9 +726,10 @@ async def reconcile_invoice(
         discrepancy_summary=serialized_discrepancies,
         comparison_details={
             "outcome": outcome,
-            "currency": invoice.currency,
+            "currency": locked_inv.currency,
             "po_number": po.po_number,
-            "invoice_number": invoice.invoice_number,
+            "invoice_number": locked_inv.invoice_number,
+            "is_final_invoice": effective_is_final,
             "price_overbilling": str(report.price_overbilling),
             "quantity_overbilling": str(report.quantity_overbilling),
             "tax_overbilling": str(report.tax_overbilling),
@@ -549,8 +743,9 @@ async def reconcile_invoice(
             "delivery_assessments": serialized_deliveries,
         },
     )
-    session.add(reconciliation)
-    await session.flush()
+    reconciliation = await _supersede_and_insert_reconciliation(
+        session, invoice_id=locked_inv.id, new_rec=reconciliation
+    )
 
     for dr in active_deliveries:
         session.add(

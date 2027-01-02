@@ -40,6 +40,7 @@ class ExtractedPOLine(BaseModel):
     line_subtotal: Decimal
     tax_amount: Decimal
     line_total: Decimal
+    po_line_number: int | None = None
 
 
 class ExtractedPurchaseOrder(BaseModel):
@@ -85,6 +86,7 @@ class ExtractedInvoiceLine(BaseModel):
     line_subtotal: Decimal
     tax_amount: Decimal
     line_total: Decimal
+    po_line_number: int | None = None
 
 
 class ExtractedInvoice(BaseModel):
@@ -127,6 +129,7 @@ class ExtractedDeliveryLine(BaseModel):
     unit: str = "UNIT"
     received_quantity: Decimal
     damaged_quantity: Decimal = Decimal("0")
+    po_line_number: int | None = None
 
     @model_validator(mode="after")
     def _check_quantities(self) -> ExtractedDeliveryLine:

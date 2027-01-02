@@ -625,13 +625,19 @@ def _index_deliveries(
     return indexed
 
 
+def _norm_sku(sku: str) -> str:
+    return sku.strip().upper()
+
+
 def _lookup_delivery(
     po_line: POLineSpec,
     delivery_map: Mapping[str, DeliveryStatusSpec],
 ) -> DeliveryStatusSpec | None:
     if po_line.po_line_id is not None and po_line.po_line_id in delivery_map:
         return delivery_map[po_line.po_line_id]
-    return delivery_map.get(po_line.sku)
+    if po_line.sku in delivery_map:
+        return delivery_map[po_line.sku]
+    return delivery_map.get(_norm_sku(po_line.sku))
 
 
 def _resolve_po_line(
@@ -640,6 +646,8 @@ def _resolve_po_line(
     po_by_line_number: Mapping[int, tuple[str, POLineSpec]],
     po_by_sku: Mapping[str, list[tuple[str, POLineSpec]]],
 ) -> tuple[tuple[str, POLineSpec] | None, Discrepancy | None]:
+    norm_inv_sku = _norm_sku(inv_line.sku)
+
     if inv_line.po_line_id is not None:
         matched = po_by_id.get(inv_line.po_line_id)
         if matched is None:
@@ -650,7 +658,7 @@ def _resolve_po_line(
                 line_number=inv_line.line_number,
                 sku=inv_line.sku,
             )
-        if matched[1].sku != inv_line.sku:
+        if _norm_sku(matched[1].sku) != norm_inv_sku:
             return None, Discrepancy(
                 code=DiscrepancyCode.UNKNOWN_SKU,
                 severity=DiscrepancySeverity.ERROR,
@@ -664,7 +672,7 @@ def _resolve_po_line(
 
     if inv_line.po_line_number is not None:
         matched = po_by_line_number.get(inv_line.po_line_number)
-        if matched is None or matched[1].sku != inv_line.sku:
+        if matched is None or _norm_sku(matched[1].sku) != norm_inv_sku:
             return None, Discrepancy(
                 code=DiscrepancyCode.UNKNOWN_SKU,
                 severity=DiscrepancySeverity.ERROR,
@@ -674,7 +682,7 @@ def _resolve_po_line(
             )
         return matched, None
 
-    candidates = po_by_sku.get(inv_line.sku, [])
+    candidates = po_by_sku.get(norm_inv_sku, [])
     if not candidates:
         return None, Discrepancy(
             code=DiscrepancyCode.UNKNOWN_SKU,
@@ -771,7 +779,7 @@ def reconcile_invoice_against_po(
             if po_line.line_number in po_by_line_number:
                 raise ValueError(f"Duplicate line_number on PO: {po_line.line_number}")
             po_by_line_number[po_line.line_number] = entry
-        po_by_sku[po_line.sku].append(entry)
+        po_by_sku[_norm_sku(po_line.sku)].append(entry)
 
     delivery_map = _index_deliveries(deliveries) if deliveries is not None else None
     delivery_assessments: dict[str, DeliveryAssessment] = {}
@@ -815,10 +823,13 @@ def reconcile_invoice_against_po(
         po_tax_rate = to_decimal(po_line.tax_rate, field_name="po_tax_rate")
 
         # Look up cumulative invoiced quantity by PO line key (falling back to SKU for unique lines).
+        norm_po_sku = _norm_sku(po_line.sku)
         if po_key in cumulative_invoiced:
             prev_qty = cumulative_invoiced[po_key]
-        elif len(po_by_sku[po_line.sku]) == 1 and po_line.sku in cumulative_invoiced:
+        elif len(po_by_sku[norm_po_sku]) == 1 and po_line.sku in cumulative_invoiced:
             prev_qty = cumulative_invoiced[po_line.sku]
+        elif len(po_by_sku[norm_po_sku]) == 1 and norm_po_sku in cumulative_invoiced:
+            prev_qty = cumulative_invoiced[norm_po_sku]
         else:
             prev_qty = Decimal("0.0000")
 
@@ -1031,8 +1042,12 @@ def reconcile_invoice_against_po(
             po_qty = round_storage(to_decimal(po_line.ordered_quantity, field_name="ordered_quantity"))
             po_price = to_decimal(po_line.unit_price, field_name="po_unit_price")
             billed_qty = cumulative_invoiced.get(po_key)
-            if billed_qty is None and len(po_by_sku[po_line.sku]) == 1:
-                billed_qty = cumulative_invoiced.get(po_line.sku, Decimal("0.0000"))
+            norm_po_sku = _norm_sku(po_line.sku)
+            if billed_qty is None and len(po_by_sku[norm_po_sku]) == 1:
+                billed_qty = cumulative_invoiced.get(
+                    po_line.sku,
+                    cumulative_invoiced.get(norm_po_sku, Decimal("0.0000")),
+                )
             billed_qty = billed_qty if billed_qty is not None else Decimal("0.0000")
 
             if billed_qty < po_qty:
